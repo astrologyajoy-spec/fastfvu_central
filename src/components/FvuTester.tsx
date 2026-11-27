@@ -99,9 +99,10 @@ export function FvuTester() {
       }
     }
 
-    // 2. Fallback to errorContent text
-    if (result.errorContent && fileName === result.errorFileName) {
-      const blob = new Blob([result.errorContent], { type: 'text/plain;charset=utf-8' });
+    // 2. Fallback to text preview/error content in memory
+    const inlineText = result.status === 'SUCCESS' ? result.fvuContentPreview : result.errorContent;
+    if (inlineText) {
+      const blob = new Blob([inlineText], { type: 'application/octet-stream' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -113,14 +114,37 @@ export function FvuTester() {
       return;
     }
 
-    // 3. Fallback to backend download endpoint
-    const downloadEndpoint = result.downloadUrl || `${BACKEND_URL}/api/v1/fvu/download?filename=${encodeURIComponent(fileName)}`;
-    const a = document.createElement('a');
-    a.href = downloadEndpoint;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    // 3. Verified fetch fallback from backend download endpoint (never save JSON errors as .fvu)
+    try {
+      const downloadEndpoint =
+        result.downloadUrl && !result.downloadUrl.startsWith('data:')
+          ? result.downloadUrl
+          : `${BACKEND_URL}/api/v1/fvu/download?filename=${encodeURIComponent(fileName)}`;
+      const res = await fetch(downloadEndpoint);
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || contentType.includes('application/json')) {
+        let errMessage = 'Generated file could not be downloaded. Please re-run validation.';
+        if (contentType.includes('application/json')) {
+          try {
+            const json = await res.json();
+            errMessage = json.message || json.error || errMessage;
+          } catch {}
+        }
+        setClientError(errMessage);
+        return;
+      }
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+    } catch (err: any) {
+      setClientError(err?.message || 'Failed to download FVU file.');
+    }
   };
 
   const handleGenerateFvu = async (e: React.FormEvent) => {
@@ -147,6 +171,7 @@ export function FvuTester() {
           fileContent,
           csiFileName: csiFile ? csiFile.name : null,
           csiFileContent,
+          preferLocal: true,
         }),
       });
 
@@ -161,7 +186,9 @@ export function FvuTester() {
         }
       }
 
-      if (!res.ok || data.status === 'FAILED' || data.success === false) {
+      if (data.status === 'PENDING' || data.pending || data.dispatchedToGithub) {
+        setClientError(data.message || 'Validation job is still processing. Please retry in a moment.');
+      } else if (!res.ok || data.status === 'FAILED' || data.success === false) {
         setResult({
           status: 'FAILED',
           message: data.message || data.error || 'Validation failed. Review the error report below.',

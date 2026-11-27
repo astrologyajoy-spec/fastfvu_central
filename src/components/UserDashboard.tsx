@@ -124,7 +124,7 @@ export function UserDashboard({ userSession, onSignOut }: UserDashboardProps) {
       const response = await fetch(`${BACKEND_URL}/api/v1/fvu/download?filename=${encodeURIComponent(filename)}`);
       if (!response.ok) {
         // Fallback to in-memory base64 if present
-        if (validationResult && validationResult.fileContentBase64) {
+        if (validationResult && validationResult.fileContentBase64 && (filename === validationResult.fvuFileName || filename === validationResult.errorFileName)) {
           try {
             const byteCharacters = atob(validationResult.fileContentBase64);
             const byteNumbers = new Array(byteCharacters.length);
@@ -147,27 +147,32 @@ export function UserDashboard({ userSession, onSignOut }: UserDashboardProps) {
           }
         }
 
-        alert("File could not be downloaded from server storage. Please re-run validation.");
+        const msg = await response.text().catch(() => '');
+        setValidationResult(prev => ({
+          status: 'FAILED',
+          message: msg || "File could not be downloaded from server storage. Please re-upload your .txt & .csi to regenerate.",
+          errors: prev?.errors
+        }));
         return;
       }
       
-      const contentType = response.headers.get("content-type");
-      if (contentType && contentType.includes("application/json")) {
+      const contentType = response.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
         const json = await response.json();
-        if (json.publicUrl || json.downloadUrl) {
-          const directUrl = json.publicUrl || json.downloadUrl;
+        if (json.publicUrl) {
           const a = document.createElement('a');
-          a.href = directUrl;
+          a.href = json.publicUrl;
           a.download = filename;
-          a.target = '_blank';
           document.body.appendChild(a);
           a.click();
           document.body.removeChild(a);
           return;
-        } else if (json.status === 'PROCESSING') {
-          alert("File validation is still in progress. Please wait a moment.");
-          return;
         }
+        setValidationResult({
+          status: json.status === 'FAILED' ? 'FAILED' : 'PENDING',
+          message: json.message || "File validation is still in progress or unavailable. Please re-run validation."
+        });
+        return;
       }
 
       const blob = await response.blob();
@@ -181,7 +186,10 @@ export function UserDashboard({ userSession, onSignOut }: UserDashboardProps) {
       document.body.removeChild(a);
     } catch (err) {
       console.error("Download error:", err);
-      alert("An error occurred while downloading the file.");
+      setValidationResult({
+        status: 'FAILED',
+        message: "An error occurred while downloading the file. Please re-run validation."
+      });
     }
   };
 
@@ -270,7 +278,8 @@ export function UserDashboard({ userSession, onSignOut }: UserDashboardProps) {
           fileName: uploadedFile.name,
           fileContent: fileContent,
           csiFileName: uploadedCsiFile ? uploadedCsiFile.name : null,
-          csiFileContent: csiFileContent
+          csiFileContent: csiFileContent,
+          preferLocal: true
         })
       });
       

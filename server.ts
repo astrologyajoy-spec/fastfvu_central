@@ -25,6 +25,21 @@ app.use(express.json());
 const storage = multer.memoryStorage();
 const upload = multer({ storage });
 
+const ARTIFACTS_DIR = path.resolve(os.tmpdir(), 'fastfvu-artifacts');
+
+async function persistOutputArtifact(fileName: string | undefined, content: Buffer | string | undefined) {
+  if (!fileName || content === undefined || content === null) return;
+  const safeName = path.basename(fileName);
+  inMemoryFileStore.set(fileName, content);
+  inMemoryFileStore.set(safeName, content);
+  try {
+    await fs.promises.mkdir(ARTIFACTS_DIR, { recursive: true });
+    await fs.promises.writeFile(path.join(ARTIFACTS_DIR, safeName), content);
+  } catch (err) {
+    console.warn("[Artifacts] Failed writing artifact to temp disk:", err);
+  }
+}
+
 const cleanupFiles = (files: string[]) => {
   // No longer needed for memoryStorage, keeping dummy function for backwards compatibility
 };
@@ -92,9 +107,14 @@ async function initDB() {
     `);
 
     try {
-      // Ensure csi_filename column exists if table was already created
+      // Ensure csi_filename and download_url columns exist if table was already created
       try {
         await connection.query("ALTER TABLE fvu_logs ADD COLUMN csi_filename VARCHAR(255) NULL");
+      } catch (e: any) {
+        // Column may already exist
+      }
+      try {
+        await connection.query("ALTER TABLE fvu_logs ADD COLUMN download_url TEXT NULL");
       } catch (e: any) {
         // Column may already exist
       }
@@ -278,7 +298,8 @@ app.post("/api/fvu/validate", async (req, res) => {
       fileName = "statement_q4.txt", 
       fileContent = "",
       csiFileName = null,
-      csiFileContent = null
+      csiFileContent = null,
+      preferLocal = false
     } = req.body || {};
 
     if (!fileContent) {
@@ -298,11 +319,12 @@ app.post("/api/fvu/validate", async (req, res) => {
 
     const githubPat = process.env.GITHUB_PAT_TOKEN || process.env.GITHUB_PAT || process.env.GITHUB_TOKEN;
     const githubRepo = process.env.GITHUB_REPO || process.env.GITHUB_REPOSITORY || "astrologyajoy-spec/fastfvu_central";
+    const useRemoteGithub = Boolean(githubPat) && !preferLocal;
 
     let dispatchedToGithub = false;
     let githubDispatchError: string | null = null;
 
-    if (githubPat) {
+    if (useRemoteGithub) {
       try {
         const [owner, repo] = (githubRepo || "astrologyajoy-spec/fastfvu_central").split('/');
         console.log(`[Express Validation] Triggering GitHub Actions dispatch for ${owner}/${repo} using Octokit...`);
@@ -368,15 +390,11 @@ app.post("/api/fvu/validate", async (req, res) => {
         : Buffer.from(fvuResult.fvuFileContent, 'utf-8');
       fileContentBase64 = fvuBuf.toString('base64');
       fvuContentPreview = fvuBuf.toString('utf-8').slice(0, 20000);
-      if (fvuResult.fvuFileName) {
-        inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
-      }
+      await persistOutputArtifact(fvuResult.fvuFileName, fvuResult.fvuFileContent);
     } else if (!fvuResult.success && fvuResult.errorContent) {
       rawTextContent = fvuResult.errorContent;
       fileContentBase64 = Buffer.from(fvuResult.errorContent, 'utf-8').toString('base64');
-      if (fvuResult.errorFileName) {
-        inMemoryFileStore.set(fvuResult.errorFileName, fvuResult.errorContent);
-      }
+      await persistOutputArtifact(fvuResult.errorFileName, fvuResult.errorContent);
     }
 
     let storageUrl: string | null = null;
@@ -524,9 +542,9 @@ app.post("/api/v1/fvu/generate", async (req, res) => {
       const fvuResult = await executeFVU(statementData, fileName, csiData, csiFileName);
       const recordedOutputFile = fvuResult.success ? fvuResult.fvuFileName : fvuResult.errorFileName;
       if (fvuResult.success && fvuResult.fvuFileName && fvuResult.fvuFileContent) {
-        inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
+        await persistOutputArtifact(fvuResult.fvuFileName, fvuResult.fvuFileContent);
       } else if (!fvuResult.success && fvuResult.errorFileName && fvuResult.errorContent) {
-        inMemoryFileStore.set(fvuResult.errorFileName, fvuResult.errorContent);
+        await persistOutputArtifact(fvuResult.errorFileName, fvuResult.errorContent);
       }
 
       await connection.query(
@@ -579,17 +597,61 @@ app.get("/api/fvu/status", async (req, res) => {
     return res.status(200).json({ status: "PROCESSING", message: "No filename provided" });
   }
 
+  const baseName = path.basename(filename);
+  const fvuCandidate = baseName.replace(/\.[^/.]+$/, "") + ".fvu";
+  const errCandidate = baseName.replace(/\.[^/.]+$/, "") + ".err";
+
+  // Check in-memory or local artifact directory first
+  if (inMemoryFileStore.has(baseName) || fs.existsSync(path.join(ARTIFACTS_DIR, baseName))) {
+    const isErr = baseName.toLowerCase().endsWith('.err');
+    return res.status(200).json({
+      status: isErr ? "FAILED" : "COMPLETED",
+      filename: baseName,
+      downloadUrl: `/api/v1/fvu/download?filename=${encodeURIComponent(baseName)}`,
+      message: isErr ? "Validation failed." : "Validation completed successfully."
+    });
+  }
+  if (inMemoryFileStore.has(fvuCandidate) || fs.existsSync(path.join(ARTIFACTS_DIR, fvuCandidate))) {
+    return res.status(200).json({
+      status: "COMPLETED",
+      filename: fvuCandidate,
+      downloadUrl: `/api/v1/fvu/download?filename=${encodeURIComponent(fvuCandidate)}`,
+      message: "Validation completed successfully."
+    });
+  }
+  if (inMemoryFileStore.has(errCandidate) || fs.existsSync(path.join(ARTIFACTS_DIR, errCandidate))) {
+    return res.status(200).json({
+      status: "FAILED",
+      filename: errCandidate,
+      downloadUrl: `/api/v1/fvu/download?filename=${encodeURIComponent(errCandidate)}`,
+      message: "Validation failed."
+    });
+  }
+
   const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
   const bucketName = process.env.SUPABASE_BUCKET_NAME || 'fvu-reports';
 
   try {
-    const [rows]: any = await pool.query(
-      `SELECT id, filename, output_filename, status, error_details, download_url 
-       FROM fvu_logs 
-       WHERE filename = ? OR output_filename = ? 
-       ORDER BY id DESC LIMIT 1`,
-      [filename, filename]
-    );
+    let rows: any[] = [];
+    try {
+      const [r]: any = await pool.query(
+        `SELECT id, filename, output_filename, status, error_details, download_url 
+         FROM fvu_logs 
+         WHERE filename = ? OR output_filename = ? 
+         ORDER BY id DESC LIMIT 1`,
+        [filename, filename]
+      );
+      rows = r || [];
+    } catch {
+      const [r]: any = await pool.query(
+        `SELECT id, filename, output_filename, status, error_details 
+         FROM fvu_logs 
+         WHERE filename = ? OR output_filename = ? 
+         ORDER BY id DESC LIMIT 1`,
+        [filename, filename]
+      );
+      rows = r || [];
+    }
 
     if (!rows || rows.length === 0) {
       return res.status(200).json({ status: "PROCESSING", message: "Job awaiting runner execution..." });
@@ -611,7 +673,7 @@ app.get("/api/fvu/status", async (req, res) => {
         status: "COMPLETED",
         filename: targetFile,
         publicUrl,
-        downloadUrl: publicUrl,
+        downloadUrl: publicUrl || `/api/v1/fvu/download?filename=${encodeURIComponent(targetFile)}`,
         message: "Validation completed successfully."
       });
     }
@@ -620,7 +682,7 @@ app.get("/api/fvu/status", async (req, res) => {
       status: "FAILED",
       filename: targetFile,
       publicUrl,
-      downloadUrl: publicUrl,
+      downloadUrl: publicUrl || `/api/v1/fvu/download?filename=${encodeURIComponent(targetFile)}`,
       error_details: log.error_details,
       message: "Validation failed."
     });
@@ -633,101 +695,144 @@ app.get("/api/fvu/status", async (req, res) => {
 // Download FVU or Error file
 app.get("/api/v1/fvu/download", async (req, res) => {
   const filename = req.query.filename as string;
-  const wantsJson = req.query.json === 'true' || req.headers.accept?.includes('application/json');
+  const wantsJson = req.query.json === 'true';
 
   if (!filename || typeof filename !== 'string') {
     return res.status(400).send("Filename is required");
   }
 
+  const baseName = path.basename(filename);
   const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
   const bucketName = process.env.SUPABASE_BUCKET_NAME || 'fvu-reports';
 
   try {
-    // 1. Check DB first
-    const [rows]: any = await pool.query(
-      `SELECT id, filename, output_filename, status, download_url 
-       FROM fvu_logs 
-       WHERE filename = ? OR output_filename = ? 
-       ORDER BY id DESC LIMIT 1`,
-      [filename, filename]
-    );
-
-    if (rows && rows.length > 0) {
-      const log = rows[0];
-      if (log.status === 'PENDING' || log.status === 'PROCESSING') {
-        return res.status(200).json({ 
-          status: "PROCESSING", 
-          message: "Validation in progress on GitHub Actions Runner..." 
+    // 1. Check in-memory generated artifact store FIRST (fastest & DB-independent)
+    const cachedFile = inMemoryFileStore.get(filename) || inMemoryFileStore.get(baseName);
+    if (cachedFile) {
+      if (wantsJson) {
+        return res.status(200).json({
+          status: baseName.toLowerCase().endsWith('.err') ? 'FAILED' : 'COMPLETED',
+          filename: baseName,
+          downloadUrl: `/api/v1/fvu/download?filename=${encodeURIComponent(baseName)}`
         });
       }
-
-      const publicUrl = log.download_url || (supabaseUrl ? `${supabaseUrl}/storage/v1/object/public/${bucketName}/${log.output_filename || filename}` : null);
-      if (publicUrl) {
-        if (wantsJson) {
-          return res.status(200).json({
-            status: log.status === 'FAILED' ? 'FAILED' : 'COMPLETED',
-            filename: log.output_filename || filename,
-            publicUrl,
-            downloadUrl: publicUrl
-          });
-        }
-        return res.redirect(302, publicUrl);
-      }
-    }
-
-    // 2. Direct Supabase storage check
-    if (supabaseUrl) {
-      const publicUrl = `${supabaseUrl}/storage/v1/object/public/${bucketName}/${filename}`;
-      const response = await fetch(publicUrl, { method: 'HEAD' });
-      if (response.ok) {
-        if (wantsJson) {
-          return res.status(200).json({
-            status: "COMPLETED",
-            filename,
-            publicUrl,
-            downloadUrl: publicUrl
-          });
-        }
-        return res.redirect(302, publicUrl);
-      }
-    }
-
-    // 3. Check in-memory generated artifact store
-    const cachedFile = inMemoryFileStore.get(filename);
-    if (cachedFile) {
-      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("Content-Disposition", `attachment; filename="${baseName}"`);
       res.setHeader("Content-Type", "application/octet-stream");
       return res.status(200).send(typeof cachedFile === 'string' ? Buffer.from(cachedFile, 'utf-8') : cachedFile);
     }
 
-    // 4. Fallback to local files
-    const parts = filename.split('_');
+    // 2. Check persistent local disk artifact directory & temp session directories SECOND
+    const parts = baseName.split('_');
     const sessionId = parts.length >= 2 ? parts[1].split('.')[0] : 'default';
     const candidatePaths = [
-      path.resolve(os.tmpdir(), 'fastfvu', sessionId, filename),
-      path.resolve(os.tmpdir(), filename),
-      path.resolve(process.cwd(), 'temp', sessionId, filename),
-      path.resolve(process.cwd(), filename)
+      path.join(ARTIFACTS_DIR, baseName),
+      path.resolve(os.tmpdir(), 'fastfvu', sessionId, baseName),
+      path.resolve(os.tmpdir(), baseName),
+      path.resolve(process.cwd(), 'temp', sessionId, baseName),
+      path.resolve(process.cwd(), baseName)
     ];
 
     for (const cPath of candidatePaths) {
       try {
-        const fsModule = await import('fs/promises');
-        const fileBuffer = await fsModule.readFile(cPath);
-        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        const fileBuffer = await fs.promises.readFile(cPath);
+        if (wantsJson) {
+          return res.status(200).json({
+            status: baseName.toLowerCase().endsWith('.err') ? 'FAILED' : 'COMPLETED',
+            filename: baseName,
+            downloadUrl: `/api/v1/fvu/download?filename=${encodeURIComponent(baseName)}`
+          });
+        }
+        res.setHeader("Content-Disposition", `attachment; filename="${baseName}"`);
         res.setHeader("Content-Type", "application/octet-stream");
         return res.status(200).send(fileBuffer);
-      } catch (e) {}
+      } catch {}
     }
 
-    return res.status(200).json({ 
-      status: "PROCESSING", 
-      message: "File processing or awaiting storage upload." 
-    });
+    // 3. Check DB for cloud/Supabase redirect URL (safe against missing download_url column)
+    try {
+      let rows: any[] = [];
+      try {
+        const [r]: any = await pool.query(
+          `SELECT id, filename, output_filename, status, download_url 
+           FROM fvu_logs 
+           WHERE filename = ? OR output_filename = ? 
+           ORDER BY id DESC LIMIT 1`,
+          [filename, filename]
+        );
+        rows = r || [];
+      } catch {
+        const [r]: any = await pool.query(
+          `SELECT id, filename, output_filename, status 
+           FROM fvu_logs 
+           WHERE filename = ? OR output_filename = ? 
+           ORDER BY id DESC LIMIT 1`,
+          [filename, filename]
+        );
+        rows = r || [];
+      }
+
+      if (rows && rows.length > 0) {
+        const log = rows[0];
+        if (log.status === 'PENDING' || log.status === 'PROCESSING') {
+          if (wantsJson) {
+            return res.status(200).json({
+              status: "PROCESSING",
+              message: "Validation in progress on GitHub Actions Runner..."
+            });
+          }
+          return res.status(409).send("Validation still in progress. Please wait a moment and try again.");
+        }
+
+        const publicUrl = log.download_url || (supabaseUrl ? `${supabaseUrl}/storage/v1/object/public/${bucketName}/${log.output_filename || baseName}` : null);
+        if (publicUrl) {
+          if (wantsJson) {
+            return res.status(200).json({
+              status: log.status === 'FAILED' ? 'FAILED' : 'COMPLETED',
+              filename: log.output_filename || baseName,
+              publicUrl,
+              downloadUrl: publicUrl
+            });
+          }
+          return res.redirect(302, publicUrl);
+        }
+      }
+    } catch (dbErr) {
+      console.warn("Download DB lookup warning:", dbErr);
+    }
+
+    // 4. Direct Supabase storage check
+    if (supabaseUrl) {
+      try {
+        const publicUrl = `${supabaseUrl}/storage/v1/object/public/${bucketName}/${baseName}`;
+        const response = await fetch(publicUrl, { method: 'HEAD' });
+        if (response.ok) {
+          if (wantsJson) {
+            return res.status(200).json({
+              status: "COMPLETED",
+              filename: baseName,
+              publicUrl,
+              downloadUrl: publicUrl
+            });
+          }
+          return res.redirect(302, publicUrl);
+        }
+      } catch {}
+    }
+
+    if (wantsJson) {
+      return res.status(200).json({
+        status: "PROCESSING",
+        message: "File processing or awaiting storage upload."
+      });
+    }
+    return res.status(404).send(`Generated file "${baseName}" not found or expired. Please re-run validation.`);
 
   } catch (err) {
     console.warn("Download endpoint exception:", err);
-    return res.status(200).json({ status: "PROCESSING", message: "Checking status..." });
+    if (wantsJson) {
+      return res.status(200).json({ status: "PROCESSING", message: "Checking status..." });
+    }
+    return res.status(500).send("Unable to download file. Please re-run validation.");
   }
 });
 
@@ -758,6 +863,7 @@ app.post(
       
       // Email could be passed via body
       const email = req.body.email || "developer@fastfvu.central";
+      const preferLocal = req.body.preferLocal === true || req.body.preferLocal === 'true';
 
       const startTime = Date.now();
       const safeBaseName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.[^/.]+$/, "");
@@ -768,7 +874,7 @@ app.post(
       const githubPat = process.env.GITHUB_PAT_TOKEN || process.env.GITHUB_PAT || process.env.GITHUB_TOKEN;
       const githubRepo = process.env.GITHUB_REPO || process.env.GITHUB_REPOSITORY || "astrologyajoy-spec/fastfvu_central";
 
-      if (githubPat) {
+      if (githubPat && !preferLocal) {
         try {
           const [owner, repo] = (githubRepo || "astrologyajoy-spec/fastfvu_central").split('/');
           console.log(`[Generate-FVU] Triggering GitHub Actions dispatch for ${owner}/${repo} using Octokit...`);
@@ -828,21 +934,21 @@ app.post(
           return res.status(status).json({ error: "Failed to trigger GitHub Action: " + errMsg });
         }
       } else {
-        // Fallback: execute locally via Java / Native Node FVU engine
+        // Execute locally via Java / Native Node FVU engine
         const fvuResult = await executeFVU(txtContent, fileName, csiContent || undefined, csiFileName || undefined);
         const recordedOutputFile = fvuResult.success ? fvuResult.fvuFileName : fvuResult.errorFileName;
 
         let fileContentBase64: string | null = null;
         let fvuContentPreview: string | null = null;
         if (fvuResult.success && fvuResult.fvuFileName && fvuResult.fvuFileContent) {
-          inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
+          await persistOutputArtifact(fvuResult.fvuFileName, fvuResult.fvuFileContent);
           const fvuBuf = Buffer.isBuffer(fvuResult.fvuFileContent)
             ? fvuResult.fvuFileContent
             : Buffer.from(fvuResult.fvuFileContent, 'utf-8');
           fileContentBase64 = fvuBuf.toString('base64');
           fvuContentPreview = fvuBuf.toString('utf-8').slice(0, 20000);
         } else if (!fvuResult.success && fvuResult.errorFileName && fvuResult.errorContent) {
-          inMemoryFileStore.set(fvuResult.errorFileName, fvuResult.errorContent);
+          await persistOutputArtifact(fvuResult.errorFileName, fvuResult.errorContent);
           fileContentBase64 = Buffer.from(fvuResult.errorContent, 'utf-8').toString('base64');
         }
 

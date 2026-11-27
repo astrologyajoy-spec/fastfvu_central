@@ -40,7 +40,7 @@ export default function App() {
     setUserSession({ email, apiKey });
   };
 
-  const triggerDownload = (fileName: string, base64?: string, urlFallback?: string) => {
+  const triggerDownload = async (fileName: string, base64?: string, urlFallback?: string) => {
     if (base64) {
       const byteChars = atob(base64);
       const byteNums = new Array(byteChars.length);
@@ -60,12 +60,25 @@ export default function App() {
     }
 
     if (urlFallback) {
-      const a = document.createElement('a');
-      a.href = urlFallback;
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      try {
+        const res = await fetch(urlFallback);
+        const contentType = res.headers.get("content-type") || "";
+        if (!res.ok || contentType.includes("application/json")) {
+          setError("Generated file could not be downloaded. Please re-run generation.");
+          return;
+        }
+        const blob = await res.blob();
+        const url = window.URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        window.URL.revokeObjectURL(url);
+        document.body.removeChild(a);
+      } catch (err: any) {
+        setError(err?.message || "Failed to download file.");
+      }
     }
   };
 
@@ -86,6 +99,7 @@ export default function App() {
       formData.append("csiFile", csiFile);
     }
     formData.append("email", userSession?.email || "developer@fastfvu.central");
+    formData.append("preferLocal", "true");
 
     try {
       const response = await fetch("/api/fvu", {
