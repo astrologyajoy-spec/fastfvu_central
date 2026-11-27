@@ -360,9 +360,14 @@ app.post("/api/fvu/validate", async (req, res) => {
 
     let fileContentBase64: string | null = null;
     let rawTextContent: string | null = null;
+    let fvuContentPreview: string | null = null;
 
     if (fvuResult.success && fvuResult.fvuFileContent) {
-      fileContentBase64 = Buffer.from(fvuResult.fvuFileContent).toString('base64');
+      const fvuBuf = Buffer.isBuffer(fvuResult.fvuFileContent)
+        ? fvuResult.fvuFileContent
+        : Buffer.from(fvuResult.fvuFileContent, 'utf-8');
+      fileContentBase64 = fvuBuf.toString('base64');
+      fvuContentPreview = fvuBuf.toString('utf-8').slice(0, 20000);
       if (fvuResult.fvuFileName) {
         inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
       }
@@ -421,6 +426,9 @@ app.post("/api/fvu/validate", async (req, res) => {
       return res.status(400).json({
         success: false,
         status: "FAILED",
+        fvuVersion: fvuResult.fvuVersionUsed || "1.2",
+        selectedJar: fvuResult.selectedJar,
+        headerDetails: fvuResult.headerDetails,
         errors: fvuResult.errors,
         errorFileName: fvuResult.errorFileName,
         downloadUrl,
@@ -435,10 +443,13 @@ app.post("/api/fvu/validate", async (req, res) => {
     res.json({
       success: true,
       status: "SUCCESS",
-      fvuVersion: "1.1",
+      fvuVersion: fvuResult.fvuVersionUsed || "1.2",
+      selectedJar: fvuResult.selectedJar,
+      headerDetails: fvuResult.headerDetails,
       errorCount: 0,
       processingTimeMs: fvuResult.processingTimeMs,
       fvuFileName: fvuResult.fvuFileName,
+      fvuContentPreview,
       downloadUrl,
       fileContentBase64,
       message: "Validated successfully by FastFVU Engine."
@@ -821,11 +832,23 @@ app.post(
         const fvuResult = await executeFVU(txtContent, fileName, csiContent || undefined, csiFileName || undefined);
         const recordedOutputFile = fvuResult.success ? fvuResult.fvuFileName : fvuResult.errorFileName;
 
+        let fileContentBase64: string | null = null;
+        let fvuContentPreview: string | null = null;
         if (fvuResult.success && fvuResult.fvuFileName && fvuResult.fvuFileContent) {
           inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
+          const fvuBuf = Buffer.isBuffer(fvuResult.fvuFileContent)
+            ? fvuResult.fvuFileContent
+            : Buffer.from(fvuResult.fvuFileContent, 'utf-8');
+          fileContentBase64 = fvuBuf.toString('base64');
+          fvuContentPreview = fvuBuf.toString('utf-8').slice(0, 20000);
         } else if (!fvuResult.success && fvuResult.errorFileName && fvuResult.errorContent) {
           inMemoryFileStore.set(fvuResult.errorFileName, fvuResult.errorContent);
+          fileContentBase64 = Buffer.from(fvuResult.errorContent, 'utf-8').toString('base64');
         }
+
+        const downloadUrl = recordedOutputFile
+          ? `/api/v1/fvu/download?filename=${encodeURIComponent(recordedOutputFile)}`
+          : null;
 
         try {
           if (pool) {
@@ -856,8 +879,15 @@ app.post(
           return res.status(400).json({
             success: false,
             status: "FAILED",
+            fvuVersion: fvuResult.fvuVersionUsed || "1.2",
+            selectedJar: fvuResult.selectedJar,
+            headerDetails: fvuResult.headerDetails,
             errors: fvuResult.errors,
             errorFileName: fvuResult.errorFileName,
+            errorContent: fvuResult.errorContent,
+            downloadUrl,
+            fileContentBase64,
+            processingTimeMs: fvuResult.processingTimeMs,
             error: fvuResult.errors?.[0]?.message || "FVU validation failed. Check Dashboard Logs for the error report."
           });
         }
@@ -866,8 +896,15 @@ app.post(
           success: true,
           status: "SUCCESS",
           fileName,
+          fvuVersion: fvuResult.fvuVersionUsed || "1.2",
+          selectedJar: fvuResult.selectedJar,
+          headerDetails: fvuResult.headerDetails,
           fvuFileName: fvuResult.fvuFileName,
-          message: `FVU generated successfully (${fvuResult.fvuFileName})! Check your Dashboard Logs above to download the output.`
+          fvuContentPreview,
+          downloadUrl,
+          fileContentBase64,
+          processingTimeMs: fvuResult.processingTimeMs,
+          message: `FVU generated successfully (${fvuResult.fvuFileName})!`
         });
       }
 

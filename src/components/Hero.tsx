@@ -4,9 +4,19 @@ import { ShieldCheck, Cpu, ArrowRight, Zap, Code, CheckCircle2, Server, FileChec
 interface HeroProps {
   onOpenAuth: () => void;
   onExplorePlayground: () => void;
+  onExploreTester?: () => void;
 }
 
-export function Hero({ onOpenAuth, onExplorePlayground }: HeroProps) {
+export function Hero({ onOpenAuth, onExplorePlayground, onExploreTester }: HeroProps) {
+  const scrollToTester = () => {
+    if (onExploreTester) {
+      onExploreTester();
+    } else {
+      const el = document.getElementById('fvu-tester');
+      if (el) el.scrollIntoView({ behavior: 'smooth' });
+    }
+  };
+
   return (
     <div className="relative overflow-hidden bg-slate-950 text-white pt-12 pb-24 lg:pt-20 lg:pb-32">
       {/* Background glow elements */}
@@ -38,19 +48,28 @@ export function Hero({ onOpenAuth, onExplorePlayground }: HeroProps) {
             {/* CTAs */}
             <div className="flex flex-col sm:flex-row items-center justify-center lg:justify-start gap-4 pt-2">
               <button
-                onClick={onOpenAuth}
-                className="w-full sm:w-auto inline-flex items-center justify-center space-x-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-semibold px-8 py-4 rounded-xl shadow-xl shadow-indigo-600/25 transition-all duration-200 text-base group cursor-pointer"
+                onClick={scrollToTester}
+                className="w-full sm:w-auto inline-flex items-center justify-center space-x-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-semibold px-7 py-4 rounded-xl shadow-xl shadow-indigo-600/25 transition-all duration-200 text-base group cursor-pointer"
               >
-                <span>Start for Free</span>
+                <FileCheck className="w-5 h-5" />
+                <span>Upload .TXT & .CSI</span>
                 <ArrowRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
               </button>
 
               <button
+                onClick={onOpenAuth}
+                className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 bg-slate-900 hover:bg-slate-800 text-slate-100 border border-slate-700 font-semibold px-7 py-4 rounded-xl transition-all duration-200 text-base cursor-pointer"
+              >
+                <Zap className="w-5 h-5 text-emerald-400" />
+                <span>Get API Key</span>
+              </button>
+
+              <button
                 onClick={onExplorePlayground}
-                className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 font-semibold px-8 py-4 rounded-xl transition-all duration-200 text-base"
+                className="w-full sm:w-auto inline-flex items-center justify-center space-x-2 bg-slate-900/70 hover:bg-slate-800 text-slate-300 border border-slate-800 font-semibold px-6 py-4 rounded-xl transition-all duration-200 text-base cursor-pointer"
               >
                 <Code className="w-5 h-5 text-blue-400" />
-                <span>Read API Docs</span>
+                <span>API Docs</span>
               </button>
             </div>
 

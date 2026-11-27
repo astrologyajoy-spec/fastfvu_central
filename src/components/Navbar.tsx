@@ -11,6 +11,7 @@ export function Navbar({ onOpenAuth, activeSection, setActiveSection }: NavbarPr
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const navLinks = [
+    { name: 'Test FVU Upload', href: '#fvu-tester' },
     { name: 'Features', href: '#features' },
     { name: 'How It Works', href: '#how-it-works' },
     { name: 'API Playground', href: '#playground' },

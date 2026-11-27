@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { X, Key, CheckCircle2, Copy, Check, ArrowRight, Loader2 } from 'lucide-react';
+import { X, Key, CheckCircle2, Copy, Check, ArrowRight, Loader2, Mail, Lock, Zap } from 'lucide-react';
 import { GoogleLogin } from '@react-oauth/google';
-import { AUTH_GOOGLE_URL } from '../config';
+import { AUTH_GOOGLE_URL, AUTH_REGISTER_URL } from '../config';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -46,11 +46,46 @@ export function AuthModal({ isOpen, onClose, onLoginSuccess }: AuthModalProps) {
   const [isRegistered, setIsRegistered] = useState(false);
   const [generatedKey, setGeneratedKey] = useState('');
   const [userEmail, setUserEmail] = useState('');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
   const [copied, setCopied] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
+
+  const signInWithEmail = async (email: string, password: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(AUTH_REGISTER_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await res.json();
+      if (res.ok && data?.apiKey) {
+        setUserEmail(String(data.email || email));
+        setGeneratedKey(String(data.apiKey));
+        setIsRegistered(true);
+      } else {
+        setError(extractErrorMessage(data?.error || 'Could not generate API key.'));
+      }
+    } catch (err: any) {
+      setError(extractErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleEmailSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailInput.trim() || !passwordInput.trim()) {
+      setError('Please enter both email and password.');
+      return;
+    }
+    signInWithEmail(emailInput.trim(), passwordInput);
+  };
 
   const handleGoogleSuccess = async (credentialResponse: any) => {
     setLoading(true);
@@ -144,13 +179,13 @@ export function AuthModal({ isOpen, onClose, onLoginSuccess }: AuthModalProps) {
 
         {!isRegistered ? (
           <div>
-            <div className="flex items-center space-x-3 mb-8">
+            <div className="flex items-center space-x-3 mb-6">
               <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white">
                 <Key className="w-5 h-5" />
               </div>
               <div>
                 <h3 className="text-lg font-bold text-white">Get Your API Key</h3>
-                <p className="text-xs text-slate-400">Sign in to access FastFVU Central instantly</p>
+                <p className="text-xs text-slate-400">Sign in to access Dashboard & FVU History</p>
               </div>
             </div>
 
@@ -167,19 +202,65 @@ export function AuthModal({ isOpen, onClose, onLoginSuccess }: AuthModalProps) {
                   <span className="text-sm text-slate-400">Authenticating securely...</span>
                 </div>
               ) : (
-                <div className="w-full flex justify-center py-4 bg-slate-800/50 rounded-xl border border-slate-800">
-                  <GoogleLogin
-                    onSuccess={handleGoogleSuccess}
-                    onError={() => setError('Google login failed. Please try again.')}
-                    theme="filled_black"
-                    size="large"
-                    shape="rectangular"
-                    text="continue_with"
-                  />
-                </div>
+                <>
+                  <div className="w-full flex justify-center py-3 bg-slate-800/50 rounded-xl border border-slate-800">
+                    <GoogleLogin
+                      onSuccess={handleGoogleSuccess}
+                      onError={() => setError('Google login unavailable on this domain. Use Email or Instant Demo below.')}
+                      theme="filled_black"
+                      size="large"
+                      shape="rectangular"
+                      text="continue_with"
+                    />
+                  </div>
+
+                  <div className="w-full flex items-center gap-3 text-[11px] uppercase tracking-wider text-slate-500">
+                    <div className="h-px flex-1 bg-slate-800" />
+                    <span>or sign in with email</span>
+                    <div className="h-px flex-1 bg-slate-800" />
+                  </div>
+
+                  <form onSubmit={handleEmailSubmit} className="w-full space-y-3">
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="email"
+                        value={emailInput}
+                        onChange={(e) => setEmailInput(e.target.value)}
+                        placeholder="developer@company.com"
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="password"
+                        value={passwordInput}
+                        onChange={(e) => setPasswordInput(e.target.value)}
+                        placeholder="Password"
+                        className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-sm transition-colors cursor-pointer"
+                    >
+                      Continue with Email
+                    </button>
+                  </form>
+
+                  <button
+                    type="button"
+                    onClick={() => signInWithEmail('developer@fastfvu.central', 'demo_pass_123')}
+                    className="w-full py-2.5 px-4 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 font-semibold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                    <span>Quick Demo Login (Instant Dashboard Access)</span>
+                  </button>
+                </>
               )}
               
-              <p className="text-[11px] text-slate-500 text-center max-w-xs pt-4 border-t border-slate-800/80">
+              <p className="text-[11px] text-slate-500 text-center max-w-xs pt-3 border-t border-slate-800/80">
                 By signing in, you agree to our Developer Terms of Service and Privacy Policy.
               </p>
             </div>

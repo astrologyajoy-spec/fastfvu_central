@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Navbar } from './components/Navbar';
 import { Hero } from './components/Hero';
+import { FvuTester } from './components/FvuTester';
 import { Features } from './components/Features';
 import { HowItWorks } from './components/HowItWorks';
 import { ApiPlayground } from './components/ApiPlayground';
@@ -10,7 +11,15 @@ import { AuthModal } from './components/AuthModal';
 import { Footer } from './components/Footer';
 import { UserDashboard } from './components/UserDashboard';
 import { FileUp, FileCheck, Loader2, AlertCircle, Download, FileText } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { AnimatePresence } from 'motion/react';
+
+interface GuiOutputState {
+  status: 'SUCCESS' | 'FAILED';
+  message: string;
+  outputFileName?: string;
+  fileContentBase64?: string;
+  downloadUrl?: string;
+}
 
 export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -22,13 +31,42 @@ export default function App() {
   const [csiFile, setCsiFile] = useState<File | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [success, setSuccess] = useState<string | null>(null);
+  const [guiOutput, setGuiOutput] = useState<GuiOutputState | null>(null);
   
   const txtInputRef = React.useRef<HTMLInputElement>(null);
   const csiInputRef = React.useRef<HTMLInputElement>(null);
 
   const handleLoginSuccess = (email: string, apiKey: string) => {
     setUserSession({ email, apiKey });
+  };
+
+  const triggerDownload = (fileName: string, base64?: string, urlFallback?: string) => {
+    if (base64) {
+      const byteChars = atob(base64);
+      const byteNums = new Array(byteChars.length);
+      for (let i = 0; i < byteChars.length; i++) {
+        byteNums[i] = byteChars.charCodeAt(i);
+      }
+      const blob = new Blob([new Uint8Array(byteNums)], { type: 'application/octet-stream' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+      return;
+    }
+
+    if (urlFallback) {
+      const a = document.createElement('a');
+      a.href = urlFallback;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    }
   };
 
   const handleGuiSubmit = async (e: React.FormEvent) => {
@@ -40,7 +78,7 @@ export default function App() {
 
     setIsProcessing(true);
     setError(null);
-    setSuccess(null);
+    setGuiOutput(null);
 
     const formData = new FormData();
     formData.append("txtFile", txtFile);
@@ -66,10 +104,25 @@ export default function App() {
       }
 
       if (!response.ok) {
+        if (data.errorFileName || data.fileContentBase64) {
+          setGuiOutput({
+            status: 'FAILED',
+            message: data.error || "FVU validation failed. Download the error report below.",
+            outputFileName: data.errorFileName,
+            fileContentBase64: data.fileContentBase64,
+            downloadUrl: data.downloadUrl,
+          });
+        }
         throw new Error(data.error || "Failed to process files.");
       }
 
-      setSuccess(data.message || "Job dispatched successfully! Please check your Dashboard Logs above to download the output.");
+      setGuiOutput({
+        status: 'SUCCESS',
+        message: data.message || "FVU file generated successfully!",
+        outputFileName: data.fvuFileName,
+        fileContentBase64: data.fileContentBase64,
+        downloadUrl: data.downloadUrl,
+      });
       setTxtFile(null);
       setCsiFile(null);
       
@@ -85,7 +138,7 @@ export default function App() {
       <div className="bg-slate-950 min-h-screen">
         <UserDashboard userSession={userSession} onSignOut={() => setUserSession(null)} />
         
-        {/* GUI Automation Section - Only visible to authenticated users */}
+        {/* GUI Automation Section */}
         <section id="gui-generator" className="py-20 px-4 sm:px-6 lg:px-8 bg-slate-900/50 border-t border-slate-800">
           <div className="max-w-3xl mx-auto">
             <div className="text-center mb-10">
@@ -93,10 +146,10 @@ export default function App() {
                 <FileText className="w-6 h-6" />
               </div>
               <h2 className="text-3xl font-extrabold text-white tracking-tight mb-2">
-                GUI Automation & Python FVU Bridge
+                Direct Multipart FVU Generator (.TXT + .CSI)
               </h2>
               <p className="text-slate-400">
-                Upload your TDS .txt and optional .csi challan files to execute the background Java RPU via Python automation.
+                Upload your TDS .txt and optional .csi challan files to validate and download the generated .fvu directly.
               </p>
             </div>
 
@@ -163,15 +216,39 @@ export default function App() {
 
                 <AnimatePresence>
                   {error && (
-                    <div className="bg-red-950/50 border border-red-800 text-red-300 p-4 rounded-xl flex items-center gap-3">
-                      <AlertCircle className="w-5 h-5 shrink-0 text-red-400" />
-                      <span className="text-sm">{error}</span>
+                    <div className="bg-red-950/50 border border-red-800 text-red-300 p-4 rounded-xl flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <AlertCircle className="w-5 h-5 shrink-0 text-red-400" />
+                        <span className="text-sm">{error}</span>
+                      </div>
+                      {guiOutput?.status === 'FAILED' && guiOutput.outputFileName && (
+                        <button
+                          type="button"
+                          onClick={() => triggerDownload(guiOutput.outputFileName!, guiOutput.fileContentBase64, guiOutput.downloadUrl)}
+                          className="shrink-0 inline-flex items-center gap-1.5 bg-red-600 hover:bg-red-500 text-white text-xs font-semibold px-3 py-1.5 rounded-lg"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download .ERR</span>
+                        </button>
+                      )}
                     </div>
                   )}
-                  {success && (
-                    <div className="bg-emerald-950/50 border border-emerald-800 text-emerald-300 p-4 rounded-xl flex items-center gap-3">
-                      <Download className="w-5 h-5 shrink-0 text-emerald-400" />
-                      <span className="text-sm">{success}</span>
+                  {guiOutput?.status === 'SUCCESS' && (
+                    <div className="bg-emerald-950/50 border border-emerald-800 text-emerald-300 p-4 rounded-xl flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <Download className="w-5 h-5 shrink-0 text-emerald-400" />
+                        <span className="text-sm">{guiOutput.message}</span>
+                      </div>
+                      {guiOutput.outputFileName && (
+                        <button
+                          type="button"
+                          onClick={() => triggerDownload(guiOutput.outputFileName!, guiOutput.fileContentBase64, guiOutput.downloadUrl)}
+                          className="shrink-0 inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold px-3.5 py-2 rounded-lg"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download {guiOutput.outputFileName}</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </AnimatePresence>
@@ -184,10 +261,10 @@ export default function App() {
                   {isProcessing ? (
                     <>
                       <Loader2 className="w-5 h-5 animate-spin" />
-                      <span>Executing Automation Bridge...</span>
+                      <span>Generating FVU File...</span>
                     </>
                   ) : (
-                    <span>Run Python Automation & Generate FVU</span>
+                    <span>Upload & Generate .FVU</span>
                   )}
                 </button>
               </form>
@@ -211,7 +288,12 @@ export default function App() {
           const el = document.getElementById('playground');
           if (el) el.scrollIntoView({ behavior: 'smooth' });
         }}
+        onExploreTester={() => {
+          const el = document.getElementById('fvu-tester');
+          if (el) el.scrollIntoView({ behavior: 'smooth' });
+        }}
       />
+      <FvuTester />
       <Features />
       <HowItWorks />
       <ApiPlayground />
