@@ -63,7 +63,11 @@ def main():
         except Exception:
             pass
 
-    # Desktop GUI Window Automation inside Xvfb Virtual Display
+    import re
+    ver_match = re.search(r"([0-9]+\.[0-9]+)", os.path.basename(jar_path))
+    fvu_version = ver_match.group(1) if ver_match else "1.2"
+
+    # Desktop GUI & CLI Automation inside Xvfb Virtual Display
     cmd = [
         "xvfb-run",
         "-a",
@@ -74,8 +78,9 @@ def main():
         "FVUGUIAutomator",
         txt_path,
         err_path,
+        fvu_path,
         csi_path if csi_path and csi_path != '0' else "0",
-        "8.5"
+        fvu_version
     ]
 
     try:

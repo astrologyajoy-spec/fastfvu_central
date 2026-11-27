@@ -7,11 +7,15 @@ export function getDbPool(): mysql.Pool | null {
     return poolInstance;
   }
 
-  const host = process.env.DB_HOST || process.env.TIDB_HOST || "gateway01.ap-southeast-1.prod.aws.tidbcloud.com";
-  const user = process.env.DB_USER || process.env.TIDB_USER || "2eNMjq4nRAhJLGj.root";
-  const password = process.env.DB_PASSWORD || process.env.TIDB_PASSWORD || "Q5RkIDlfG3lqUlOL";
+  const host = process.env.DB_HOST || process.env.TIDB_HOST;
+  const user = process.env.DB_USER || process.env.TIDB_USER;
+  const password = process.env.DB_PASSWORD || process.env.TIDB_PASSWORD;
   const database = process.env.DB_NAME || process.env.TIDB_DATABASE || "fastfvu_central";
   const port = Number(process.env.DB_PORT || process.env.TIDB_PORT || 4000);
+
+  if (!host || !user) {
+    return null;
+  }
 
   try {
     poolInstance = mysql.createPool({

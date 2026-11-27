@@ -6,15 +6,16 @@
 
 FROM node:18-bullseye-slim
 
-# Install OpenJDK 17 JRE and necessary utilities
+# Install OpenJDK 17 JDK and Xvfb (required for Govt FVU JAR Swing/Xvfb execution)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    openjdk-17-jre-headless \
+    openjdk-17-jdk-headless \
+    xvfb \
     ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Verify Java installation
-RUN java -version
+RUN java -version && javac -version
 
 # Set working directory
 WORKDIR /app

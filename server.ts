@@ -1,11 +1,11 @@
-import { executeFVU, generateNativeNodeFVU } from "./src/lib/fvuEngine.js";
+import { executeFVU } from "./src/lib/fvuEngine.js";
 import { uploadToSupabase } from "./src/lib/storage.js";
 import express from "express";
 import path from "path";
 import os from "os";
 import dotenv from "dotenv";
 import { OAuth2Client } from "google-auth-library";
-import { pool } from "./src/lib/db.js";
+import { pool, inMemoryFileStore } from "./src/lib/db.js";
 import multer from "multer";
 import { spawn } from "child_process";
 import fs from "fs";
@@ -41,7 +41,7 @@ app.use((req, res, next) => {
   next();
 });
 
-app.options('*all', cors());
+app.options('*', cors());
 
 // Initialize Database Tables
 async function initDB() {
@@ -91,31 +91,33 @@ async function initDB() {
       )
     `);
 
-    // Ensure csi_filename column exists if table was already created
     try {
-      await connection.query("ALTER TABLE fvu_logs ADD COLUMN csi_filename VARCHAR(255) NULL");
-    } catch (e: any) {
-      // Column may already exist
+      // Ensure csi_filename column exists if table was already created
+      try {
+        await connection.query("ALTER TABLE fvu_logs ADD COLUMN csi_filename VARCHAR(255) NULL");
+      } catch (e: any) {
+        // Column may already exist
+      }
+
+      // 4. Seed dummy data for playground
+      const [dummyUser]: any = await connection.query("SELECT id FROM users WHERE email = 'developer@fastfvu.central'");
+      let dummyUserId;
+      if (!dummyUser || dummyUser.length === 0) {
+         const [res]: any = await connection.query("INSERT INTO users (email, password, name, role) VALUES ('developer@fastfvu.central', 'dummy_pass', 'Developer', 'admin')");
+         dummyUserId = res.insertId;
+      } else {
+         dummyUserId = dummyUser[0].id;
+      }
+
+      await connection.query("INSERT IGNORE INTO api_keys (user_id, api_key) VALUES (?, 'ffv_test_9982x')", [dummyUserId]);
+      await connection.query("INSERT IGNORE INTO api_keys (user_id, api_key) VALUES (?, 'ffv_live_9982x')", [dummyUserId]);
+    } finally {
+      connection.release();
     }
 
-    connection.release();
-    
-    // 4. Seed dummy data for playground
-    const [dummyUser]: any = await connection.query("SELECT id FROM users WHERE email = 'developer@fastfvu.central'");
-    let dummyUserId;
-    if (!dummyUser || dummyUser.length === 0) {
-       const [res]: any = await connection.query("INSERT INTO users (email, password, name, role) VALUES ('developer@fastfvu.central', 'dummy_pass', 'Developer', 'admin')");
-       dummyUserId = res.insertId;
-    } else {
-       dummyUserId = dummyUser[0].id;
-    }
-
-    await connection.query("INSERT IGNORE INTO api_keys (user_id, api_key) VALUES (?, 'ffv_test_9982x')", [dummyUserId]);
-    await connection.query("INSERT IGNORE INTO api_keys (user_id, api_key) VALUES (?, 'ffv_live_9982x')", [dummyUserId]);
-
-    console.log("Database Schemas & Migrations initialized successfully for TiDB/MySQL.");
+    console.log("Database Schemas & Migrations initialized successfully.");
   } catch (err: any) {
-    console.warn("Database initialization skipped (Access Denied or Connection Failed). Please check your TiDB credentials in .env.");
+    console.warn("Database initialization skipped (Access Denied or Connection Failed). Please check your DB credentials in .env.");
   }
 }
 
@@ -352,16 +354,8 @@ app.post("/api/fvu/validate", async (req, res) => {
       });
     }
 
-    // Fallback: Use FastFVU Native JS Engine (Zero Java calls)
-    const headerDetails = {
-      rpuSoftware: "FastFVU Central",
-      fileType: "TDS/TCS",
-      formType: "24Q/26Q",
-      tan: "",
-      rpuVersion: "1.1"
-    };
-
-    const fvuResult = generateNativeNodeFVU(fileContent, fileName, headerDetails, csiFileContent || undefined);
+    // Run Govt FVU JAR Engine (or Native Node.js NSDL Engine if Java JRE is unavailable)
+    const fvuResult = await executeFVU(fileContent, fileName, csiFileContent || undefined, csiFileName || undefined);
     const recordedOutputFile = fvuResult.success ? fvuResult.fvuFileName : fvuResult.errorFileName;
 
     let fileContentBase64: string | null = null;
@@ -369,9 +363,15 @@ app.post("/api/fvu/validate", async (req, res) => {
 
     if (fvuResult.success && fvuResult.fvuFileContent) {
       fileContentBase64 = Buffer.from(fvuResult.fvuFileContent).toString('base64');
+      if (fvuResult.fvuFileName) {
+        inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
+      }
     } else if (!fvuResult.success && fvuResult.errorContent) {
       rawTextContent = fvuResult.errorContent;
       fileContentBase64 = Buffer.from(fvuResult.errorContent, 'utf-8').toString('base64');
+      if (fvuResult.errorFileName) {
+        inMemoryFileStore.set(fvuResult.errorFileName, fvuResult.errorContent);
+      }
     }
 
     let storageUrl: string | null = null;
@@ -509,9 +509,14 @@ app.post("/api/v1/fvu/generate", async (req, res) => {
       apiKeyId = keys[0].id;
       userId = keys[0].user_id;
 
-      // Process using Java Engine
+      // Process using Java / Native Engine
       const fvuResult = await executeFVU(statementData, fileName, csiData, csiFileName);
       const recordedOutputFile = fvuResult.success ? fvuResult.fvuFileName : fvuResult.errorFileName;
+      if (fvuResult.success && fvuResult.fvuFileName && fvuResult.fvuFileContent) {
+        inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
+      } else if (!fvuResult.success && fvuResult.errorFileName && fvuResult.errorContent) {
+        inMemoryFileStore.set(fvuResult.errorFileName, fvuResult.errorContent);
+      }
 
       await connection.query(
         "INSERT INTO fvu_logs (user_id, api_key_id, filename, csi_filename, output_filename, status, error_details) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -676,7 +681,15 @@ app.get("/api/v1/fvu/download", async (req, res) => {
       }
     }
 
-    // 3. Fallback to local files
+    // 3. Check in-memory generated artifact store
+    const cachedFile = inMemoryFileStore.get(filename);
+    if (cachedFile) {
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("Content-Type", "application/octet-stream");
+      return res.status(200).send(typeof cachedFile === 'string' ? Buffer.from(cachedFile, 'utf-8') : cachedFile);
+    }
+
+    // 4. Fallback to local files
     const parts = filename.split('_');
     const sessionId = parts.length >= 2 ? parts[1].split('.')[0] : 'default';
     const candidatePaths = [
@@ -804,7 +817,58 @@ app.post(
           return res.status(status).json({ error: "Failed to trigger GitHub Action: " + errMsg });
         }
       } else {
-        return res.status(500).json({ error: "GitHub PAT missing. Cannot dispatch to Vercel/GitHub Actions." });
+        // Fallback: execute locally via Java / Native Node FVU engine
+        const fvuResult = await executeFVU(txtContent, fileName, csiContent || undefined, csiFileName || undefined);
+        const recordedOutputFile = fvuResult.success ? fvuResult.fvuFileName : fvuResult.errorFileName;
+
+        if (fvuResult.success && fvuResult.fvuFileName && fvuResult.fvuFileContent) {
+          inMemoryFileStore.set(fvuResult.fvuFileName, fvuResult.fvuFileContent);
+        } else if (!fvuResult.success && fvuResult.errorFileName && fvuResult.errorContent) {
+          inMemoryFileStore.set(fvuResult.errorFileName, fvuResult.errorContent);
+        }
+
+        try {
+          if (pool) {
+            const connection = await pool.getConnection();
+            try {
+              const [users]: any = await connection.query("SELECT id FROM users WHERE email = ?", [email]);
+              const userId = (users && users.length > 0) ? users[0].id : null;
+              await connection.query(
+                "INSERT INTO fvu_logs (user_id, filename, csi_filename, output_filename, status, error_details) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                  userId,
+                  fileName,
+                  csiFileName || null,
+                  recordedOutputFile || null,
+                  fvuResult.success ? "SUCCESS" : "FAILED",
+                  fvuResult.success ? null : JSON.stringify(fvuResult.errors)
+                ]
+              );
+            } finally {
+              connection.release();
+            }
+          }
+        } catch (e) {
+          console.warn("[Generate-FVU] DB log skipped:", e);
+        }
+
+        if (!fvuResult.success) {
+          return res.status(400).json({
+            success: false,
+            status: "FAILED",
+            errors: fvuResult.errors,
+            errorFileName: fvuResult.errorFileName,
+            error: fvuResult.errors?.[0]?.message || "FVU validation failed. Check Dashboard Logs for the error report."
+          });
+        }
+
+        return res.json({
+          success: true,
+          status: "SUCCESS",
+          fileName,
+          fvuFileName: fvuResult.fvuFileName,
+          message: `FVU generated successfully (${fvuResult.fvuFileName})! Check your Dashboard Logs above to download the output.`
+        });
       }
 
     } catch (error: any) {
@@ -826,7 +890,7 @@ async function startServer() {
   } else if (!process.env.VERCEL) {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*all', (req, res) => {
+    app.get('*', (req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

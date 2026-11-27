@@ -149,10 +149,11 @@ function run() {
     return { success: false };
   };
 
-  const className = 'com.tin.FVU.FVU';
+  const versionMatch = path.basename(jarPath).match(/([0-9]+\.[0-9]+)/);
+  const fvuVersion = versionMatch ? versionMatch[1] : '1.2';
 
-  appendLog(`\n[INFO] Executing Desktop-Style GUI Automator Entry Point (Swing EDT + Xvfb)...`);
-  let guiCmd = `java -Dfile.encoding=UTF-8 -cp "${automatorCp}" FVUGUIAutomator "${inputPath}" "${errPath}" "${csiPath !== '0' ? csiPath : '0'}"`;
+  appendLog(`\n[INFO] Executing Govt FVU Automation Runner (Detected JAR Version: ${fvuVersion})...`);
+  let guiCmd = `java -Dfile.encoding=UTF-8 -cp "${automatorCp}" FVUGUIAutomator "${inputPath}" "${errPath}" "${fvuPath}" "${csiPath !== '0' ? csiPath : '0'}" "${fvuVersion}"`;
   if (process.platform === 'linux') {
     guiCmd = `xvfb-run -a -e xvfb_error.log ${guiCmd}`;
   }

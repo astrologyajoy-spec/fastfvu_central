@@ -85,6 +85,12 @@ jobs:
             unzip -l "$JAR_PATH" 2>/dev/null | grep -E -i "FVU|TDS" | head -n 30 || true
           fi
 
+      - name: Install Xvfb Virtual Display
+        run: |
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y xvfb
+          fi
+
       - name: Write Input Files to Disk
         id: write_input
         env:
@@ -94,15 +100,18 @@ jobs:
           CSI_FILE_CONTENT: ${{ github.event.client_payload.csiFileContent }}
         run: |
           echo "=== Step: Write Input Files ==="
-          mkdir -p tmp_job
-          FILE_NAME="${FILE_NAME:-statement.txt}"
-          echo "$FILE_CONTENT" > "tmp_job/$FILE_NAME"
-          echo "Input text file written successfully to disk: tmp_job/$FILE_NAME" | tee input_write.log
-
-          if [ -n "$CSI_FILE_CONTENT" ] && [ -n "$CSI_FILE_NAME" ]; then
-            echo "$CSI_FILE_CONTENT" > "tmp_job/$CSI_FILE_NAME"
-            echo "CSI file written successfully to disk: tmp_job/$CSI_FILE_NAME" >> input_write.log
-          fi
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            fs.mkdirSync("tmp_job", { recursive: true });
+            const fileName = process.env.FILE_NAME || "statement.txt";
+            fs.writeFileSync(path.join("tmp_job", fileName), process.env.FILE_CONTENT || "", "utf8");
+            console.log("Input text file written successfully: tmp_job/" + fileName);
+            if (process.env.CSI_FILE_CONTENT && process.env.CSI_FILE_NAME) {
+              fs.writeFileSync(path.join("tmp_job", process.env.CSI_FILE_NAME), process.env.CSI_FILE_CONTENT, "utf8");
+              console.log("CSI file written successfully: tmp_job/" + process.env.CSI_FILE_NAME);
+            }
+          ' | tee input_write.log
 
       - name: Execute Java JAR & Capture Logs
         id: run_java
