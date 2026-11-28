@@ -84,6 +84,11 @@ public class FVUGUIAutomator {
             safeDelete(stagedFvuFile);
             safeDelete(new File(workDir, "inputerr.html"));
             safeDelete(new File(workDir, "input.html"));
+            safeDelete(new File(workDir, "fvu.log"));
+            safeDelete(new File(workDir, "input.fvu.log"));
+
+            // Ensure e-mudhra.cer is present in workDir (Protean JAR looks for it relative to CWD)
+            ensureCertificatePresent(workDir, origOut);
 
             boolean hasCsi = rawCsiPath != null && !rawCsiPath.trim().isEmpty() && !"0".equals(rawCsiPath.trim());
             if (hasCsi) {
@@ -109,28 +114,18 @@ public class FVUGUIAutomator {
             // Start daemon that auto-dismisses any JOptionPane / JDialog popups from FVU
             startDialogAutoDismisser(origOut);
 
-            // Mode 1: Direct CLI invocation with exact 6 or 7 args expected by com.tin.FVU.FVU.main()
-            final String[] cliArgs;
-            if (stagedCsiFile != null) {
-                cliArgs = new String[]{
-                    stagedTxtFile.getAbsolutePath(),
-                    stagedErrFile.getAbsolutePath(),
-                    stagedFvuFile.getAbsolutePath(),
-                    "0",
-                    fvuVersion,
-                    "0",
-                    stagedCsiFile.getAbsolutePath()
-                };
-            } else {
-                cliArgs = new String[]{
-                    stagedTxtFile.getAbsolutePath(),
-                    stagedErrFile.getAbsolutePath(),
-                    stagedFvuFile.getAbsolutePath(),
-                    "0",
-                    fvuVersion,
-                    "0"
-                };
-            }
+            // Mode 1: Direct CLI invocation with exact 7 args expected by com.tin.FVU.FVU.main()
+            // Note: passing 6 args leaves com.tin.tds.c.u.v uninitialized (null) causing NPE in FVU.u();
+            // always pass 7 args with "" as args[6] when no .csi file is supplied.
+            final String[] cliArgs = new String[]{
+                stagedTxtFile.getAbsolutePath(),
+                stagedErrFile.getAbsolutePath(),
+                stagedFvuFile.getAbsolutePath(),
+                "0",
+                fvuVersion,
+                "0",
+                stagedCsiFile != null ? stagedCsiFile.getAbsolutePath() : ""
+            };
 
             origOut.println("[FVU Runner] Invoking com.tin.FVU.FVU.main() with " + cliArgs.length + " CLI arguments...");
 
@@ -148,7 +143,7 @@ public class FVUGUIAutomator {
             cliThread.start();
 
             // Wait up to 45s for CLI mode to produce .fvu or .err
-            boolean produced = waitForOutputFiles(workDir, stagedFvuFile, stagedErrFile, 45000);
+            boolean produced = waitForOutputFiles(workDir, stagedFvuFile, stagedErrFile, cliThread, 45000);
 
             // Check if version mismatch occurred in .err, and retry with GUI mode if CLI failed
             if (!produced || isVersionMismatchError(stagedErrFile)) {
@@ -188,11 +183,16 @@ public class FVUGUIAutomator {
                     origOut.println("[FVU Runner] VALIDATION ERRORS: Generated .err file at " + origErrFile.getAbsolutePath());
                 } else if (!dialogMessages.isEmpty()) {
                     StringBuilder sb = new StringBuilder();
-                    sb.append("1^NA^NA^^^");
+                    sb.append("1^NA^NA^^^T-FV-DLG^");
                     sb.append(String.join(" | ", dialogMessages).replace('\n', ' ').replace('\r', ' '));
                     sb.append("\n");
                     Files.writeString(origErrFile.toPath(), sb.toString());
                     origOut.println("[FVU Runner] Captured FVU Dialog message into " + origErrFile.getAbsolutePath());
+                } else {
+                    File fvuLog = new File(workDir, "fvu.log");
+                    if (fvuLog.exists() && fvuLog.length() > 0) {
+                        origErr.println("[FVU Runner] fvu.log contents:\n" + Files.readString(fvuLog.toPath()));
+                    }
                 }
             }
 
@@ -207,8 +207,34 @@ public class FVUGUIAutomator {
         }
     }
 
+    private static void ensureCertificatePresent(File workDir, PrintStream origOut) {
+        File targetCer = new File(workDir, "e-mudhra.cer");
+        if (targetCer.exists() && targetCer.length() > 0) return;
+        String cp = System.getProperty("java.class.path", "");
+        String sep = File.pathSeparator;
+        List<File> candidates = new ArrayList<>();
+        candidates.add(new File("fvu-tool/e-mudhra.cer"));
+        candidates.add(new File("e-mudhra.cer"));
+        for (String entry : cp.split(Pattern.quote(sep))) {
+            if (entry == null || entry.trim().isEmpty()) continue;
+            File f = new File(entry);
+            File dir = f.isDirectory() ? f : f.getParentFile();
+            if (dir != null) {
+                candidates.add(new File(dir, "e-mudhra.cer"));
+            }
+        }
+        for (File src : candidates) {
+            if (src.exists() && src.isFile() && src.length() > 0) {
+                try {
+                    Files.copy(src.toPath(), targetCer.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    origOut.println("[FVU Runner] Copied e-mudhra.cer from " + src.getAbsolutePath());
+                    return;
+                } catch (IOException ignored) {}
+            }
+        }
+    }
+
     private static String detectJarFvuVersion(String explicitVersion) {
-        // 1. Check com/tin/tds/a/n.class or JAR path in classpath for "TDS_STANDALONE_FVU_x.y.jar"
         String cp = System.getProperty("java.class.path", "");
         Matcher m = Pattern.compile("TDS_STANDALONE_FVU_([0-9]+\\.[0-9]+)\\.jar", Pattern.CASE_INSENSITIVE).matcher(cp);
         if (m.find()) {
@@ -228,7 +254,6 @@ public class FVUGUIAutomator {
                     Window[] windows = Window.getWindows();
                     for (Window w : windows) {
                         if (w != null && w.isShowing() && (w instanceof JDialog || w instanceof Dialog)) {
-                            // Only auto-dismiss dialogs that are alerts/JOptionPane (do not have >= 2 text fields)
                             List<Component> textFields = new ArrayList<>();
                             findTextComponents(w, textFields);
                             if (textFields.size() < 2) {
@@ -260,23 +285,39 @@ public class FVUGUIAutomator {
         t.start();
     }
 
-    private static boolean waitForOutputFiles(File workDir, File fvuFile, File errFile, long timeoutMs) throws InterruptedException {
+    private static boolean waitForOutputFiles(File workDir, File fvuFile, File errFile, Thread workerThread, long timeoutMs) throws InterruptedException {
         long start = System.currentTimeMillis();
+        long detectedAt = -1;
+        long lastSize = -1;
         while (System.currentTimeMillis() - start < timeoutMs) {
+            File activeOut = null;
             if (fvuFile.exists() && fvuFile.length() > 0) {
-                Thread.sleep(400);
-                return true;
+                activeOut = fvuFile;
+            } else if (errFile.exists() && errFile.length() > 0) {
+                activeOut = errFile;
+            } else {
+                File anyErr = findFirstErrFile(workDir);
+                if (anyErr != null && anyErr.length() > 0) {
+                    activeOut = anyErr;
+                }
             }
-            if (errFile.exists() && errFile.length() > 0) {
-                Thread.sleep(400);
-                return true;
+
+            if (activeOut != null) {
+                long curSize = activeOut.length();
+                if (detectedAt < 0) {
+                    detectedAt = System.currentTimeMillis();
+                    lastSize = curSize;
+                } else if (curSize == lastSize && (workerThread == null || !workerThread.isAlive() || System.currentTimeMillis() - detectedAt > 900)) {
+                    Thread.sleep(250);
+                    return true;
+                } else {
+                    lastSize = curSize;
+                }
+            } else if (workerThread != null && !workerThread.isAlive() && System.currentTimeMillis() - start > 1500) {
+                // CLI thread exited cleanly without producing files -> fall through
+                return false;
             }
-            File anyErr = findFirstErrFile(workDir);
-            if (anyErr != null && anyErr.length() > 0) {
-                Thread.sleep(400);
-                return true;
-            }
-            Thread.sleep(250);
+            Thread.sleep(200);
         }
         return false;
     }
@@ -362,7 +403,7 @@ public class FVUGUIAutomator {
         if (validateBtn != null) {
             final Component btn = validateBtn;
             SwingUtilities.invokeAndWait(() -> clickButton(btn));
-            waitForOutputFiles(workDir, stagedFvuFile, stagedErrFile, 45000);
+            waitForOutputFiles(workDir, stagedFvuFile, stagedErrFile, null, 45000);
         }
     }
 

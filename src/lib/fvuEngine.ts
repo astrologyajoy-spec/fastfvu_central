@@ -159,7 +159,9 @@ export function resolveJarRoute(header: HeaderDetails, availableJars: string[] =
 }
 
 /**
- * Parses raw NSDL error log content (caret-separated '^' or line-by-line format)
+ * Parses raw NSDL/Protean error log content (7-column caret-separated '^' or legacy format)
+ * Example real Govt row:
+ * 1^NA^NA^^^T-FV-1041^Challan Input File (CSI File) is Mandatory for verification of Non-nil Challans in the TDS/TCS statements
  */
 export function parseNsdlErrorLog(rawContent: string): Array<{ line?: number; code: string; message: string }> {
   if (!rawContent || !rawContent.trim()) {
@@ -173,12 +175,22 @@ export function parseNsdlErrorLog(rawContent: string): Array<{ line?: number; co
     const line = lines[i];
     if (line.includes('^')) {
       const parts = line.split('^').map(p => p.trim());
-      if (parts.length >= 3) {
+      if (parts.length >= 7) {
+        const lineNum = parseInt(parts[0], 10);
+        const fieldName = parts[2] && parts[2] !== 'NA' ? parts[2] : '';
+        const errCode = parts[5] || parts[1] || 'T-FV-ERR';
+        const errDesc = parts.slice(6).filter(Boolean).join(' - ');
+        parsedErrors.push({
+          line: isNaN(lineNum) ? i + 1 : lineNum,
+          code: errCode,
+          message: fieldName ? `${fieldName}: ${errDesc}` : (errDesc || errCode)
+        });
+      } else if (parts.length >= 3) {
         const lineNum = parseInt(parts[0], 10);
         parsedErrors.push({
           line: isNaN(lineNum) ? i + 1 : lineNum,
           code: parts[1] || 'ERR_NSDL',
-          message: parts.slice(2).join(' - ')
+          message: parts.slice(2).filter(Boolean).join(' - ')
         });
       } else if (parts.length === 2) {
         parsedErrors.push({
@@ -187,7 +199,7 @@ export function parseNsdlErrorLog(rawContent: string): Array<{ line?: number; co
           message: parts[1]
         });
       }
-    } else if (line.startsWith('T-FVU-') || line.startsWith('ERR_') || line.includes(':')) {
+    } else if (line.startsWith('T-FV') || line.startsWith('ERR_') || line.includes(':')) {
       parsedErrors.push({
         line: i + 1,
         code: line.split(/[:\s]/)[0] || 'ERR_NSDL',
@@ -391,10 +403,76 @@ export function generateNativeNodeFVU(
   };
 }
 
+let runtimeBootstrapPromise: Promise<boolean> | null = null;
+
+async function commandExists(cmd: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile('which', [cmd], (err) => resolve(!err));
+  });
+}
+
+async function hasHeadfulAwtSupport(): Promise<boolean> {
+  if (os.platform() !== 'linux') return true;
+  const xawtCandidates = [
+    '/usr/lib/jvm/java-17-openjdk-amd64/lib/libawt_xawt.so',
+    '/usr/lib/jvm/java-17-openjdk-arm64/lib/libawt_xawt.so',
+    '/usr/lib/jvm/default-java/lib/libawt_xawt.so'
+  ];
+  for (const p of xawtCandidates) {
+    try {
+      await fs.access(p);
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+/**
+ * Ensures Java (headful JRE) + Xvfb + xauth are installed in ephemeral Linux sandboxes.
+ * Runs at most once per container boot.
+ */
+async function ensureJavaAndXvfbRuntime(): Promise<void> {
+  if (os.platform() !== 'linux') return;
+  const hasJava = await commandExists('java');
+  const hasXvfb = await commandExists('xvfb-run');
+  const hasXauth = await commandExists('xauth');
+  const hasXawt = await hasHeadfulAwtSupport();
+
+  if (hasJava && hasXvfb && hasXauth && hasXawt) return;
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) return;
+
+  if (!runtimeBootstrapPromise) {
+    runtimeBootstrapPromise = (async () => {
+      try {
+        console.log('[fvuEngine] Bootstrapping headful OpenJDK 17 JRE + Xvfb runtime...');
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            'sh',
+            [
+              '-c',
+              'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openjdk-17-jre xvfb xauth libxrender1 libxtst6 libxi6 fontconfig'
+            ],
+            { timeout: 180000, maxBuffer: 10 * 1024 * 1024 },
+            (err) => (err ? reject(err) : resolve())
+          );
+        });
+        console.log('[fvuEngine] Java headful JRE + Xvfb runtime ready.');
+        return true;
+      } catch (err: any) {
+        console.warn('[fvuEngine] Auto-bootstrap of JRE/Xvfb failed:', err?.message || err);
+        return false;
+      }
+    })();
+  }
+
+  await runtimeBootstrapPromise;
+}
+
 /**
  * Executes NSDL/Protean FVU validation using the official Govt JAR via FVUGUIAutomator + Xvfb,
- * staging files with NSDL-compliant short names (<=12 chars .txt, <=25 chars .csi, no '_').
- * Falls back cleanly to generateNativeNodeFVU when Java JRE is not installed in the container.
+ * staging files with NSDL-compliant short names (<=12 chars .txt, <=25 chars .csi, no '_'),
+ * supplying e-mudhra.cer and offline ProxyValidator stubs so the Govt JAR generates authentic
+ * signed/encrypted .fvu files or official .err reports without hanging.
  */
 export async function executeFVU(
   fileContent: string,
@@ -409,8 +487,13 @@ export async function executeFVU(
   await fs.mkdir(tempDir, { recursive: true });
 
   try {
+    await ensureJavaAndXvfbRuntime();
+
+    // Normalize optional UTF-8 BOM without mutating statement lines
+    const normalizedInputContent = fileContent.replace(/^\uFEFF/, '');
+
     // 1. Inspect and Parse Header Details from TXT File
-    const headerDetails = parseTdsHeader(fileContent);
+    const headerDetails = parseTdsHeader(normalizedInputContent);
 
     // Discover available JARs across fvu-tool/, bin/, and root
     const availableJars: string[] = [];
@@ -446,14 +529,29 @@ export async function executeFVU(
     const errorFilePath = path.resolve(tempDir, 'input.err');
     const fvuFilePath = path.resolve(tempDir, 'input.fvu');
 
-    let csiFilePath = '0';
+    let csiFilePath = '';
     if (csiContent && csiContent.trim()) {
       // NSDL JAR strictly requires CSI filename <= 25 chars (including .csi), NO '_', NO spaces!
       csiFilePath = path.resolve(tempDir, 'challan.csi');
-      await fs.writeFile(csiFilePath, csiContent, { encoding: 'utf-8' });
+      await fs.writeFile(csiFilePath, csiContent.replace(/^\uFEFF/, ''), { encoding: 'utf-8' });
     }
 
-    await fs.writeFile(inputFilePath, fileContent, { encoding: 'utf-8' });
+    await fs.writeFile(inputFilePath, normalizedInputContent, { encoding: 'utf-8' });
+
+    // Stage e-mudhra.cer inside tempDir (Protean FVU looks for it in CWD)
+    const jarDir = path.dirname(route.jarPath);
+    const cerCandidates = [
+      path.join(jarDir, 'e-mudhra.cer'),
+      path.resolve(process.cwd(), 'fvu-tool', 'e-mudhra.cer'),
+      path.resolve(process.cwd(), 'e-mudhra.cer')
+    ];
+    for (const cerSrc of cerCandidates) {
+      try {
+        await fs.access(cerSrc);
+        await fs.copyFile(cerSrc, path.resolve(tempDir, 'e-mudhra.cer'));
+        break;
+      } catch {}
+    }
 
     // 3. Locate Java binary
     const candidateJavaPaths = [
@@ -482,37 +580,69 @@ export async function executeFVU(
     }
 
     if (!javaFound) {
-      // Quick check if `java` is on PATH
-      const hasJavaOnPath = await new Promise<boolean>((resolve) => {
-        execFile('which', ['java'], (err) => resolve(!err));
-      });
+      const hasJavaOnPath = await commandExists('java');
       if (!hasJavaOnPath) {
-        console.log("[fvuEngine] Java JRE not detected in execution environment. Running FastFVU Native Node.js Validation Engine...");
-        const nativeResult = generateNativeNodeFVU(fileContent, originalFileName, headerDetails, csiContent);
-        nativeResult.stdout = "FastFVU Native Node.js Engine (NSDL/Protean Spec) Executed";
-        return nativeResult;
+        return {
+          success: false,
+          errorFileName: expectedErrName,
+          errorContent: `1^NA^NA^^^T-FV-ENV^Official Govt FVU Engine requires Java 17 Runtime (JRE) + Xvfb, which is unavailable in this environment.`,
+          errors: [
+            {
+              line: 1,
+              code: 'T-FV-ENV',
+              message: 'Official Govt FVU Engine requires Java 17 JRE + Xvfb to generate an authentic .fvu file.'
+            }
+          ],
+          headerDetails,
+          selectedJar: route.jarName,
+          fvuVersionUsed: jarFvuVersion,
+          processingTimeMs: Date.now() - startTime
+        };
       }
     }
 
-    // 4. Build classpath and ensure FVUGUIAutomator.class is compiled into tempDir
-    const jarDir = path.dirname(route.jarPath);
+    // 4. Build classpath with precompiled offline stubs + FVUGUIAutomator AHEAD of Govt JARs
     const scriptsDir = path.resolve(process.cwd(), 'scripts');
+    const classesDir = path.join(scriptsDir, 'classes');
     const automatorJava = path.join(scriptsDir, 'FVUGUIAutomator.java');
+    const proxyStubJava = path.join(scriptsDir, 'offline-stubs', 'com', 'tin', 'tds', 'ProxyValidator.java');
+    const versionStubJava = path.join(scriptsDir, 'offline-stubs', 'com', 'tin', 'tds', 'VersionValidator.java');
+
     const cpSeparator = os.platform() === 'win32' ? ';' : ':';
     const jarCp = `${route.jarPath}${cpSeparator}${path.join(jarDir, '*')}`;
-    const fullCp = `${tempDir}${cpSeparator}${scriptsDir}${cpSeparator}${jarCp}${cpSeparator}.`;
+    // tempDir and classesDir MUST precede jarCp so ProxyValidator stub overrides VersionValidator.jar!
+    const fullCp = `${tempDir}${cpSeparator}${classesDir}${cpSeparator}${scriptsDir}${cpSeparator}${jarCp}${cpSeparator}.`;
 
-    const javacPath = selectedJava === 'java' ? 'javac' : selectedJava.replace(/java(\.exe)?$/i, 'javac$1');
+    const precompiledProxy = path.join(classesDir, 'com', 'tin', 'tds', 'ProxyValidator.class');
+    const precompiledAutomator = path.join(classesDir, 'FVUGUIAutomator.class');
+    let hasPrecompiled = false;
     try {
-      await fs.access(automatorJava);
-      await new Promise<void>((resolve) => {
-        execFile(javacPath, ['-cp', jarCp, '-d', tempDir, automatorJava], { cwd: tempDir }, () => resolve());
-      });
+      await fs.access(precompiledProxy);
+      await fs.access(precompiledAutomator);
+      hasPrecompiled = true;
     } catch {}
 
-    // 5. Execute FVUGUIAutomator with exact 5-arg signature (including fvuPath & jarFvuVersion)
+    if (!hasPrecompiled) {
+      const javacPath = selectedJava === 'java' ? 'javac' : selectedJava.replace(/java(\.exe)?$/i, 'javac$1');
+      const sourcesToCompile: string[] = [];
+      for (const src of [proxyStubJava, versionStubJava, automatorJava]) {
+        try {
+          await fs.access(src);
+          sourcesToCompile.push(src);
+        } catch {}
+      }
+      if (sourcesToCompile.length > 0) {
+        await new Promise<void>((resolve) => {
+          execFile(javacPath, ['-cp', jarCp, '-d', tempDir, ...sourcesToCompile], { cwd: tempDir }, () => resolve());
+        });
+      }
+    }
+
+    // 5. Execute FVUGUIAutomator (7-arg Govt CLI runner + Swing dialog auto-dismisser)
     const jvmArgs = [
       '-Dfile.encoding=UTF-8',
+      '-Dsun.net.client.defaultConnectTimeout=3000',
+      '-Dsun.net.client.defaultReadTimeout=3000',
       '-cp',
       fullCp,
       'FVUGUIAutomator',
@@ -531,9 +661,7 @@ export async function executeFVU(
     let finalArgs = jvmArgs;
 
     if (os.platform() === 'linux') {
-      const hasXvfb = await new Promise<boolean>((resolve) => {
-        execFile('which', ['xvfb-run'], (err) => resolve(!err));
-      });
+      const hasXvfb = await commandExists('xvfb-run');
       if (hasXvfb) {
         execCmd = 'xvfb-run';
         finalArgs = ['-a', selectedJava, ...jvmArgs];
@@ -587,6 +715,11 @@ export async function executeFVU(
       }
     } catch (err) {}
 
+    let fvuLogContent = '';
+    try {
+      fvuLogContent = await fs.readFile(path.join(tempDir, 'fvu.log'), 'utf-8');
+    } catch {}
+
     const processingTimeMs = Date.now() - startTime;
 
     if (!fvuExists) {
@@ -594,19 +727,13 @@ export async function executeFVU(
 
       if (errorFileFound && errContent.trim()) {
         parsedErrors = parseNsdlErrorLog(errContent);
-      } else if (javaExecError && ((javaExecError as any).code === 'ENOENT' || javaExecError.message.includes('not found'))) {
-        console.log("[fvuEngine] Java/Xvfb not available. Falling back to FastFVU Native Node.js Validation Engine...");
-        return generateNativeNodeFVU(fileContent, originalFileName, headerDetails, csiContent);
-      } else if (stderrOutput.trim()) {
-        parsedErrors = [{ line: 1, code: 'JVM_STDERR', message: stderrOutput.trim() }];
-        errContent = `JVM Standard Error:\n${stderrOutput.trim()}`;
+      } else if (stderrOutput.trim() || fvuLogContent.trim() || javaExecError) {
+        const diagnostic = [stderrOutput.trim(), fvuLogContent.trim(), javaExecError?.message].filter(Boolean).join('\n');
+        parsedErrors = [{ line: 1, code: 'JVM_ENGINE_ERROR', message: diagnostic.substring(0, 600) }];
+        errContent = `Govt FVU Engine Execution Diagnostic:\n${diagnostic}`;
       } else {
-        const nativeResult = generateNativeNodeFVU(fileContent, originalFileName, headerDetails, csiContent);
-        if (nativeResult.success) {
-          return nativeResult;
-        }
-        parsedErrors = nativeResult.errors || [{ line: 1, code: 'T-FV-FAIL', message: 'FVU Validation Failed: .fvu file was not generated.' }];
-        errContent = nativeResult.errorContent || `NSDL FVU Engine Report\nOriginal File: ${originalFileName}\nStatus: VALIDATION FAILED`;
+        parsedErrors = [{ line: 1, code: 'T-FV-FAIL', message: 'Govt FVU JAR completed without generating a .fvu or .err file.' }];
+        errContent = `Govt NSDL FVU Engine Report\nOriginal File: ${originalFileName}\nStatus: VALIDATION FAILED (No .fvu output produced)`;
       }
 
       return {

@@ -37,13 +37,11 @@ interface ValidationOutput {
 }
 
 const SAMPLE_TXT_CONTENT = [
-  '1^FH^NS1^R^06082026^1^D^CALB09143B^1^Protean RPU 1.1',
-  '2^BH^1^1^140^^^^^^^^202728^202627^Q1',
-  '3^CD^1^1^1^45000.00^0.00^0.00^0.00^0.00^45000.00^^0001234^15072026^0210001^',
-  '4^DD^1^1^1^1^ABCDE1234F^Sample Deductee^15072026^450000.00^45000.00^0.00^45000.00^15072026^194J',
+  '1^FH^NS1^R^02112026^1^D^CALB06485D^1^Protean RPU 1.2^^^^^^^^',
+  '2^BH^1^1^140^^^^^^^^CALB06485D^^BJFPM3886B^202728^202627^Q2^BLOCK DEVELOPMENT OFFICE^INDIA^1^DINHATA ROAD^DINHATA ROAD^^COOCHBEHAR^32^736170^TEST@EXAMPLE.COM^91^9563772488^^S^ARINDAM MONDAL^DDO^1^NA^NA^^^32^736170^TEST@EXAMPLE.COM^INDIA^91^9563772488^^390.00^^^^^N^^32^^^^^BJFPM3886B^^^^^^^^^1011710^^^^',
+  '3^CD^1^1^1^N^^390.00^0.00^0.00^0.00^390.00^B^^2022804^^00026^^31072026^^390.00^390.00^^0.00^0.00^^^^^',
+  '4^DD^1^1^1^O^^AMHPD7142D^CHANDAN DEY^^^^^^1023^^^Y^31072026^39000.00^^^^390.00^390.00^^31072026^1.0000^^^^^^^^^^^^^^^^^',
 ].join('\n');
-
-const SAMPLE_CSI_CONTENT = 'CALB09143B^0210001^15072026^0001234^45000.00^VERIFIED';
 
 export function FvuTester() {
   const [txtFile, setTxtFile] = useState<File | null>(null);
@@ -57,9 +55,9 @@ export function FvuTester() {
 
   const handleLoadSample = () => {
     const sampleTxt = new File([SAMPLE_TXT_CONTENT], 'form24q_sample.txt', { type: 'text/plain' });
-    const sampleCsi = new File([SAMPLE_CSI_CONTENT], 'CALB09143B150726.csi', { type: 'text/plain' });
     setTxtFile(sampleTxt);
-    setCsiFile(sampleCsi);
+    setCsiFile(null);
+    if (csiInputRef.current) csiInputRef.current.value = '';
     setResult(null);
     setClientError(null);
   };
@@ -252,7 +250,7 @@ export function FvuTester() {
                 className="inline-flex items-center space-x-1.5 text-xs font-medium bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Load Sample .TXT + .CSI</span>
+                <span>Load Sample 24Q .TXT</span>
               </button>
               {(txtFile || csiFile || result) && (
                 <button
@@ -344,7 +342,7 @@ export function FvuTester() {
                     <div className="flex flex-col items-center space-y-2 text-slate-400">
                       <FileText className="w-8 h-8 text-slate-500" />
                       <span className="text-sm font-medium text-slate-300">Click to select .CSI file</span>
-                      <span className="text-xs text-slate-500">OLTAS / e-Filing Challan file</span>
+                      <span className="text-xs text-slate-500">Mandatory for Cash/Bank (&apos;C&apos;) challans</span>
                     </div>
                   )}
                 </div>

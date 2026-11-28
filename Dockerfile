@@ -6,10 +6,16 @@
 
 FROM node:18-bullseye-slim
 
-# Install OpenJDK 17 JDK and Xvfb (required for Govt FVU JAR Swing/Xvfb execution)
+# Install OpenJDK 17 (headful JRE + JDK), Xvfb, xauth, and AWT X11 libraries (required for Govt FVU JAR Swing/Xvfb execution)
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    openjdk-17-jre \
     openjdk-17-jdk-headless \
     xvfb \
+    xauth \
+    libxrender1 \
+    libxtst6 \
+    libxi6 \
+    fontconfig \
     ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/*

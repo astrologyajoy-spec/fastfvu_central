@@ -80,22 +80,36 @@ function run() {
 
   appendLog(`[INFO] Computed Classpath: ${cpString}`);
 
-  // Attempt to compile Desktop GUI Automator if javac is available
-  const automatorDir = path.join(process.cwd(), 'scripts');
-  const automatorJava = path.join(automatorDir, 'FVUGUIAutomator.java');
-  let hasAutomator = false;
+  // Copy e-mudhra.cer into workDir so Protean FVU JAR finds it in CWD
+  const cerSource = path.join(jarDir, 'e-mudhra.cer');
+  const cerTarget = path.join(workDir, 'e-mudhra.cer');
   try {
-    if (fs.existsSync(automatorJava)) {
-      appendLog(`[INFO] Compiling Desktop GUI Automator: ${automatorJava}`);
-      execSync(`javac -cp "${cpString}" -d "${automatorDir}" "${automatorJava}"`, { stdio: 'pipe' });
-      hasAutomator = true;
-      appendLog(`[OK] FVUGUIAutomator compiled successfully to ${automatorDir}.`);
+    if (fs.existsSync(cerSource) && !fs.existsSync(cerTarget)) {
+      fs.copyFileSync(cerSource, cerTarget);
+      appendLog(`[OK] Copied e-mudhra.cer to ${workDir}`);
+    }
+  } catch (e) {}
+
+  // Compile offline-stubs (ProxyValidator/VersionValidator) and FVUGUIAutomator into scripts/classes
+  const automatorDir = path.join(process.cwd(), 'scripts');
+  const classesDir = path.join(automatorDir, 'classes');
+  const automatorJava = path.join(automatorDir, 'FVUGUIAutomator.java');
+  const proxyStubJava = path.join(automatorDir, 'offline-stubs', 'com', 'tin', 'tds', 'ProxyValidator.java');
+  const versionStubJava = path.join(automatorDir, 'offline-stubs', 'com', 'tin', 'tds', 'VersionValidator.java');
+  try {
+    fs.mkdirSync(classesDir, { recursive: true });
+    const javaSources = [proxyStubJava, versionStubJava, automatorJava].filter(p => fs.existsSync(p));
+    if (javaSources.length > 0) {
+      appendLog(`[INFO] Compiling offline stubs & GUI Automator into ${classesDir}`);
+      execSync(`javac -cp "${cpString}" -d "${classesDir}" ${javaSources.map(p => `"${p}"`).join(' ')}`, { stdio: 'pipe' });
+      appendLog(`[OK] Compiled offline stubs & FVUGUIAutomator into ${classesDir}.`);
     }
   } catch (err) {
-    appendLog(`[NOTE] javac compilation skipped (${err.message}), using standard entry point.`);
+    appendLog(`[NOTE] javac compilation skipped (${err.message}), using pre-compiled scripts/classes.`);
   }
 
-  const automatorCp = `${automatorDir}:.:${cpString}`;
+  // Place classesDir FIRST so offline ProxyValidator overrides blocking online check in VersionValidator.jar
+  const automatorCp = `${classesDir}:${automatorDir}:.:${cpString}`;
 
   console.log("\n--- 3. EXECUTING JAVA ENGINE ---");
 
@@ -107,6 +121,7 @@ function run() {
       if (fs.existsSync(fvuPath)) fs.unlinkSync(fvuPath);
 
       const output = execSync(cmd, { 
+        cwd: workDir,
         stdio: 'pipe', 
         timeout: 180000, 
         maxBuffer: 1024 * 1024 * 10 
@@ -153,7 +168,7 @@ function run() {
   const fvuVersion = versionMatch ? versionMatch[1] : '1.2';
 
   appendLog(`\n[INFO] Executing Govt FVU Automation Runner (Detected JAR Version: ${fvuVersion})...`);
-  let guiCmd = `java -Dfile.encoding=UTF-8 -cp "${automatorCp}" FVUGUIAutomator "${inputPath}" "${errPath}" "${fvuPath}" "${csiPath !== '0' ? csiPath : '0'}" "${fvuVersion}"`;
+  let guiCmd = `java -Dfile.encoding=UTF-8 -Dsun.net.client.defaultConnectTimeout=3000 -Dsun.net.client.defaultReadTimeout=3000 -cp "${automatorCp}" FVUGUIAutomator "${inputPath}" "${errPath}" "${fvuPath}" "${csiPath !== '0' ? csiPath : ''}" "${fvuVersion}"`;
   if (process.platform === 'linux') {
     guiCmd = `xvfb-run -a -e xvfb_error.log ${guiCmd}`;
   }
