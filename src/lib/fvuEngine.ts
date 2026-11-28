@@ -403,7 +403,7 @@ export function generateNativeNodeFVU(
   };
 }
 
-let runtimeBootstrapPromise: Promise<boolean> | null = null;
+let jreBootstrapPromise: Promise<string | null> | null = null;
 
 async function commandExists(cmd: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -411,68 +411,112 @@ async function commandExists(cmd: string): Promise<boolean> {
   });
 }
 
-async function hasHeadfulAwtSupport(): Promise<boolean> {
-  if (os.platform() !== 'linux') return true;
-  const xawtCandidates = [
-    '/usr/lib/jvm/java-17-openjdk-amd64/lib/libawt_xawt.so',
-    '/usr/lib/jvm/java-17-openjdk-arm64/lib/libawt_xawt.so',
-    '/usr/lib/jvm/default-java/lib/libawt_xawt.so'
-  ];
-  for (const p of xawtCandidates) {
+async function resolveExistingJavaBinary(): Promise<string | null> {
+  const candidates = [
+    process.env.JAVA_BIN,
+    process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : undefined,
+    path.resolve(process.cwd(), '.runtime', 'jre', 'bin', 'java'),
+    path.resolve(os.tmpdir(), '.runtime', 'jre', 'bin', 'java'),
+    path.resolve(process.cwd(), 'bin', 'java'),
+    path.resolve(process.cwd(), 'jre', 'bin', 'java'),
+    '/usr/bin/java',
+    '/usr/local/bin/java'
+  ].filter(Boolean) as string[];
+
+  for (const jPath of candidates) {
     try {
-      await fs.access(p);
-      return true;
+      await fs.access(jPath);
+      return jPath;
     } catch {}
   }
-  return false;
+
+  if (await commandExists('java')) {
+    return 'java';
+  }
+  return null;
 }
 
 /**
- * Ensures Java (headful JRE) + Xvfb + xauth are installed in ephemeral Linux sandboxes.
- * Runs at most once per container boot.
+ * Ensures a Java 17 JRE exists — checking local `.runtime/jre`, `/tmp/.runtime/jre`,
+ * and system PATH first, and auto-downloading Eclipse Temurin 17 JRE without root/apt
+ * if running in an ephemeral or non-root Cloud Run container.
  */
-async function ensureJavaAndXvfbRuntime(): Promise<void> {
-  if (os.platform() !== 'linux') return;
-  const hasJava = await commandExists('java');
-  const hasXvfb = await commandExists('xvfb-run');
-  const hasXauth = await commandExists('xauth');
-  const hasXawt = await hasHeadfulAwtSupport();
+async function ensurePortableJavaRuntime(): Promise<string | null> {
+  const existing = await resolveExistingJavaBinary();
+  if (existing) return existing;
 
-  if (hasJava && hasXvfb && hasXauth && hasXawt) return;
-  if (typeof process.getuid === 'function' && process.getuid() !== 0) return;
+  if (os.platform() !== 'linux') return null;
 
-  if (!runtimeBootstrapPromise) {
-    runtimeBootstrapPromise = (async () => {
+  if (!jreBootstrapPromise) {
+    jreBootstrapPromise = (async () => {
+      const arch = os.arch() === 'arm64' ? 'aarch64' : 'x64';
+      const url = `https://api.adoptium.net/v3/binary/latest/17/ga/linux/${arch}/jre/hotspot/normal/eclipse`;
+
+      const targetDirs = [
+        path.resolve(process.cwd(), '.runtime', 'jre'),
+        path.resolve(os.tmpdir(), '.runtime', 'jre')
+      ];
+
+      let installDir: string | null = null;
+      for (const dir of targetDirs) {
+        try {
+          await fs.mkdir(dir, { recursive: true });
+          const probe = path.join(dir, '.write_probe');
+          await fs.writeFile(probe, 'ok');
+          await fs.unlink(probe);
+          installDir = dir;
+          break;
+        } catch {}
+      }
+
+      if (!installDir) {
+        jreBootstrapPromise = null;
+        return null;
+      }
+
+      const tarPath = path.resolve(os.tmpdir(), `temurin-jre17-${Date.now()}.tar.gz`);
       try {
-        console.log('[fvuEngine] Bootstrapping headful OpenJDK 17 JRE + Xvfb runtime...');
+        console.log(`[fvuEngine] Downloading portable Temurin 17 JRE into ${installDir}...`);
+        const resp = await fetch(url, { redirect: 'follow' });
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status} fetching Temurin JRE`);
+        }
+        const buf = Buffer.from(await resp.arrayBuffer());
+        await fs.writeFile(tarPath, buf);
+
         await new Promise<void>((resolve, reject) => {
           execFile(
-            'sh',
-            [
-              '-c',
-              'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openjdk-17-jre xvfb xauth libxrender1 libxtst6 libxi6 fontconfig'
-            ],
-            { timeout: 180000, maxBuffer: 10 * 1024 * 1024 },
+            'tar',
+            ['-xzf', tarPath, '-C', installDir!, '--strip-components=1'],
+            { timeout: 60000 },
             (err) => (err ? reject(err) : resolve())
           );
         });
-        console.log('[fvuEngine] Java headful JRE + Xvfb runtime ready.');
-        return true;
+
+        const javaBin = path.join(installDir, 'bin', 'java');
+        await fs.chmod(javaBin, 0o755);
+        await fs.access(javaBin);
+        console.log(`[fvuEngine] Portable Java 17 JRE ready at ${javaBin}`);
+        return javaBin;
       } catch (err: any) {
-        console.warn('[fvuEngine] Auto-bootstrap of JRE/Xvfb failed:', err?.message || err);
-        return false;
+        console.warn('[fvuEngine] Portable JRE bootstrap failed:', err?.message || err);
+        jreBootstrapPromise = null;
+        return null;
+      } finally {
+        try { await fs.unlink(tarPath); } catch {}
       }
     })();
   }
 
-  await runtimeBootstrapPromise;
+  return jreBootstrapPromise;
 }
 
 /**
- * Executes NSDL/Protean FVU validation using the official Govt JAR via FVUGUIAutomator + Xvfb,
+ * Executes NSDL/Protean FVU validation using the official Govt JAR via FVUGUIAutomator
+ * in pure headless JVM mode (-Djava.awt.headless=true + HeadlessClassLoader),
  * staging files with NSDL-compliant short names (<=12 chars .txt, <=25 chars .csi, no '_'),
  * supplying e-mudhra.cer and offline ProxyValidator stubs so the Govt JAR generates authentic
- * signed/encrypted .fvu files or official .err reports without hanging.
+ * signed/encrypted .fvu files or official .err reports without hanging or needing Xvfb.
  */
 export async function executeFVU(
   fileContent: string,
@@ -487,8 +531,6 @@ export async function executeFVU(
   await fs.mkdir(tempDir, { recursive: true });
 
   try {
-    await ensureJavaAndXvfbRuntime();
-
     // Normalize optional UTF-8 BOM without mutating statement lines
     const normalizedInputContent = fileContent.replace(/^\uFEFF/, '');
 
@@ -553,55 +595,28 @@ export async function executeFVU(
       } catch {}
     }
 
-    // 3. Locate Java binary
-    const candidateJavaPaths = [
-      process.env.JAVA_BIN,
-      process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : undefined,
-      path.resolve(process.cwd(), 'bin', 'java'),
-      path.resolve(process.cwd(), 'jre', 'bin', 'java'),
-      '/usr/bin/java',
-      '/usr/local/bin/java',
-      'java'
-    ].filter(Boolean) as string[];
-
-    let selectedJava = 'java';
-    let javaFound = false;
-    for (const jPath of candidateJavaPaths) {
-      if (jPath === 'java') {
-        selectedJava = 'java';
-        break;
-      }
-      try {
-        await fs.access(jPath);
-        selectedJava = jPath;
-        javaFound = true;
-        break;
-      } catch {}
+    // 3. Locate or bootstrap Java 17 JRE (portable, rootless, Xvfb-free)
+    const selectedJava = await ensurePortableJavaRuntime();
+    if (!selectedJava) {
+      return {
+        success: false,
+        errorFileName: expectedErrName,
+        errorContent: `1^NA^NA^^^T-FV-ENV^Unable to locate or initialize Java 17 Runtime (JRE) to execute ${route.jarName}.`,
+        errors: [
+          {
+            line: 1,
+            code: 'T-FV-ENV',
+            message: `Unable to initialize Java 17 Runtime (JRE) for ${route.jarName}. Please retry in a moment.`
+          }
+        ],
+        headerDetails,
+        selectedJar: route.jarName,
+        fvuVersionUsed: jarFvuVersion,
+        processingTimeMs: Date.now() - startTime
+      };
     }
 
-    if (!javaFound) {
-      const hasJavaOnPath = await commandExists('java');
-      if (!hasJavaOnPath) {
-        return {
-          success: false,
-          errorFileName: expectedErrName,
-          errorContent: `1^NA^NA^^^T-FV-ENV^Official Govt FVU Engine requires Java 17 Runtime (JRE) + Xvfb, which is unavailable in this environment.`,
-          errors: [
-            {
-              line: 1,
-              code: 'T-FV-ENV',
-              message: 'Official Govt FVU Engine requires Java 17 JRE + Xvfb to generate an authentic .fvu file.'
-            }
-          ],
-          headerDetails,
-          selectedJar: route.jarName,
-          fvuVersionUsed: jarFvuVersion,
-          processingTimeMs: Date.now() - startTime
-        };
-      }
-    }
-
-    // 4. Build classpath with precompiled offline stubs + FVUGUIAutomator AHEAD of Govt JARs
+    // 4. Build classpath with precompiled offline stubs + HeadlessClassLoader + FVUGUIAutomator AHEAD of Govt JARs
     const scriptsDir = path.resolve(process.cwd(), 'scripts');
     const classesDir = path.join(scriptsDir, 'classes');
     const automatorJava = path.join(scriptsDir, 'FVUGUIAutomator.java');
@@ -614,10 +629,12 @@ export async function executeFVU(
     const fullCp = `${tempDir}${cpSeparator}${classesDir}${cpSeparator}${scriptsDir}${cpSeparator}${jarCp}${cpSeparator}.`;
 
     const precompiledProxy = path.join(classesDir, 'com', 'tin', 'tds', 'ProxyValidator.class');
+    const precompiledHeadless = path.join(classesDir, 'com', 'tin', 'headless', 'HeadlessClassLoader.class');
     const precompiledAutomator = path.join(classesDir, 'FVUGUIAutomator.class');
     let hasPrecompiled = false;
     try {
       await fs.access(precompiledProxy);
+      await fs.access(precompiledHeadless);
       await fs.access(precompiledAutomator);
       hasPrecompiled = true;
     } catch {}
@@ -631,6 +648,13 @@ export async function executeFVU(
           sourcesToCompile.push(src);
         } catch {}
       }
+      const headlessDir = path.join(scriptsDir, 'headless', 'com', 'tin', 'headless');
+      try {
+        const hFiles = await fs.readdir(headlessDir);
+        for (const hf of hFiles) {
+          if (hf.endsWith('.java')) sourcesToCompile.push(path.join(headlessDir, hf));
+        }
+      } catch {}
       if (sourcesToCompile.length > 0) {
         await new Promise<void>((resolve) => {
           execFile(javacPath, ['-cp', jarCp, '-d', tempDir, ...sourcesToCompile], { cwd: tempDir }, () => resolve());
@@ -638,8 +662,10 @@ export async function executeFVU(
       }
     }
 
-    // 5. Execute FVUGUIAutomator (7-arg Govt CLI runner + Swing dialog auto-dismisser)
+    // 5. Execute FVUGUIAutomator in pure headless mode (no Xvfb required!)
     const jvmArgs = [
+      '-Djava.awt.headless=true',
+      '-Dfvu.headless=true',
       '-Dfile.encoding=UTF-8',
       '-Dsun.net.client.defaultConnectTimeout=3000',
       '-Dsun.net.client.defaultReadTimeout=3000',
@@ -657,19 +683,8 @@ export async function executeFVU(
     let stderrOutput = '';
     let javaExecError: Error | null = null;
 
-    let execCmd = selectedJava;
-    let finalArgs = jvmArgs;
-
-    if (os.platform() === 'linux') {
-      const hasXvfb = await commandExists('xvfb-run');
-      if (hasXvfb) {
-        execCmd = 'xvfb-run';
-        finalArgs = ['-a', selectedJava, ...jvmArgs];
-      }
-    }
-
     await new Promise<void>((resolve) => {
-      execFile(execCmd, finalArgs, { cwd: tempDir, encoding: 'utf-8', timeout: 90000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+      execFile(selectedJava, jvmArgs, { cwd: tempDir, encoding: 'utf-8', timeout: 90000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
         if (err) {
           javaExecError = err;
           console.warn("NSDL Java process warning/exit:", err.message);

@@ -90,18 +90,22 @@ function run() {
     }
   } catch (e) {}
 
-  // Compile offline-stubs (ProxyValidator/VersionValidator) and FVUGUIAutomator into scripts/classes
+  // Compile offline-stubs (ProxyValidator/VersionValidator), headless shims, and FVUGUIAutomator into scripts/classes
   const automatorDir = path.join(process.cwd(), 'scripts');
   const classesDir = path.join(automatorDir, 'classes');
   const automatorJava = path.join(automatorDir, 'FVUGUIAutomator.java');
   const proxyStubJava = path.join(automatorDir, 'offline-stubs', 'com', 'tin', 'tds', 'ProxyValidator.java');
   const versionStubJava = path.join(automatorDir, 'offline-stubs', 'com', 'tin', 'tds', 'VersionValidator.java');
+  const headlessDir = path.join(automatorDir, 'headless', 'com', 'tin', 'headless');
   try {
     fs.mkdirSync(classesDir, { recursive: true });
-    const javaSources = [proxyStubJava, versionStubJava, automatorJava].filter(p => fs.existsSync(p));
+    const headlessJavas = fs.existsSync(headlessDir)
+      ? fs.readdirSync(headlessDir).filter(f => f.endsWith('.java')).map(f => path.join(headlessDir, f))
+      : [];
+    const javaSources = [proxyStubJava, versionStubJava, ...headlessJavas, automatorJava].filter(p => fs.existsSync(p));
     if (javaSources.length > 0) {
-      appendLog(`[INFO] Compiling offline stubs & GUI Automator into ${classesDir}`);
-      execSync(`javac -cp "${cpString}" -d "${classesDir}" ${javaSources.map(p => `"${p}"`).join(' ')}`, { stdio: 'pipe' });
+      appendLog(`[INFO] Compiling offline stubs, headless shims & GUI Automator into ${classesDir}`);
+      execSync(`javac --release 17 -cp "${cpString}" -d "${classesDir}" ${javaSources.map(p => `"${p}"`).join(' ')}`, { stdio: 'pipe' });
       appendLog(`[OK] Compiled offline stubs & FVUGUIAutomator into ${classesDir}.`);
     }
   } catch (err) {
@@ -167,11 +171,8 @@ function run() {
   const versionMatch = path.basename(jarPath).match(/([0-9]+\.[0-9]+)/);
   const fvuVersion = versionMatch ? versionMatch[1] : '1.2';
 
-  appendLog(`\n[INFO] Executing Govt FVU Automation Runner (Detected JAR Version: ${fvuVersion})...`);
-  let guiCmd = `java -Dfile.encoding=UTF-8 -Dsun.net.client.defaultConnectTimeout=3000 -Dsun.net.client.defaultReadTimeout=3000 -cp "${automatorCp}" FVUGUIAutomator "${inputPath}" "${errPath}" "${fvuPath}" "${csiPath !== '0' ? csiPath : ''}" "${fvuVersion}"`;
-  if (process.platform === 'linux') {
-    guiCmd = `xvfb-run -a -e xvfb_error.log ${guiCmd}`;
-  }
+  appendLog(`\n[INFO] Executing Govt FVU Headless Runner (Detected JAR Version: ${fvuVersion})...`);
+  const guiCmd = `java -Djava.awt.headless=true -Dfvu.headless=true -Dfile.encoding=UTF-8 -Dsun.net.client.defaultConnectTimeout=3000 -Dsun.net.client.defaultReadTimeout=3000 -cp "${automatorCp}" FVUGUIAutomator "${inputPath}" "${errPath}" "${fvuPath}" "${csiPath !== '0' ? csiPath : ''}" "${fvuVersion}"`;
   const res = tryExecute(guiCmd);
 
   if (!res.success) {

@@ -5,12 +5,15 @@ import java.awt.event.ActionEvent;
 import java.awt.event.ActionListener;
 import java.io.*;
 import java.lang.reflect.Method;
+import java.net.URL;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import com.tin.headless.HeadlessClassLoader;
+import com.tin.headless.SafeOptionPane;
 
 /**
  * FastFVU Central - Govt NSDL/Protean FVU JAR Automation Runner
@@ -103,16 +106,22 @@ public class FVUGUIAutomator {
 
             String fvuVersion = detectJarFvuVersion(explicitVersion);
 
+            final boolean headlessMode = GraphicsEnvironment.isHeadless() || "true".equalsIgnoreCase(System.getProperty("fvu.headless"));
             origOut.println("=========================================================");
             origOut.println("   FastFVU Central - Govt FVU Engine Automation Runner   ");
             origOut.println("=========================================================");
+            origOut.println("[FVU Runner] Execution Mode   : " + (headlessMode ? "Pure Headless (No X11/Xvfb)" : "Headful Swing/Xvfb"));
             origOut.println("[FVU Runner] Staged Input TXT : " + stagedTxtFile.getAbsolutePath());
             origOut.println("[FVU Runner] Output Directory : " + workDir.getAbsolutePath());
             origOut.println("[FVU Runner] Staged CSI File  : " + (stagedCsiFile != null ? stagedCsiFile.getAbsolutePath() : "None"));
             origOut.println("[FVU Runner] JAR FVU Version  : " + fvuVersion);
 
-            // Start daemon that auto-dismisses any JOptionPane / JDialog popups from FVU
-            startDialogAutoDismisser(origOut);
+            if (headlessMode) {
+                SafeOptionPane.clearMessages();
+            } else {
+                // Start daemon that auto-dismisses any JOptionPane / JDialog popups from FVU
+                startDialogAutoDismisser(origOut);
+            }
 
             // Mode 1: Direct CLI invocation with exact 7 args expected by com.tin.FVU.FVU.main()
             // Note: passing 6 args leaves com.tin.tds.c.u.v uninitialized (null) causing NPE in FVU.u();
@@ -131,7 +140,15 @@ public class FVUGUIAutomator {
 
             Thread cliThread = new Thread(() -> {
                 try {
-                    Class<?> fvuClass = Class.forName("com.tin.FVU.FVU");
+                    Class<?> fvuClass;
+                    if (headlessMode) {
+                        URL[] jarUrls = collectJarUrls(origOut);
+                        HeadlessClassLoader hcl = new HeadlessClassLoader(jarUrls, FVUGUIAutomator.class.getClassLoader());
+                        Thread.currentThread().setContextClassLoader(hcl);
+                        fvuClass = Class.forName("com.tin.FVU.FVU", true, hcl);
+                    } else {
+                        fvuClass = Class.forName("com.tin.FVU.FVU");
+                    }
                     Method mainMethod = fvuClass.getMethod("main", String[].class);
                     mainMethod.invoke(null, (Object) cliArgs);
                 } catch (Throwable t) {
@@ -145,8 +162,14 @@ public class FVUGUIAutomator {
             // Wait up to 45s for CLI mode to produce .fvu or .err
             boolean produced = waitForOutputFiles(workDir, stagedFvuFile, stagedErrFile, cliThread, 45000);
 
-            // Check if version mismatch occurred in .err, and retry with GUI mode if CLI failed
-            if (!produced || isVersionMismatchError(stagedErrFile)) {
+            if (headlessMode) {
+                for (String m : SafeOptionPane.getMessages()) {
+                    if (!dialogMessages.contains(m)) {
+                        dialogMessages.add(m);
+                    }
+                }
+            } else if (!produced || isVersionMismatchError(stagedErrFile)) {
+                // Check if version mismatch occurred in .err, and retry with GUI mode if CLI failed
                 if (isVersionMismatchError(stagedErrFile)) {
                     origOut.println("[FVU Runner] CLI reported FVU version mismatch; switching to Swing GUI automation mode...");
                     safeDelete(stagedErrFile);
@@ -232,6 +255,34 @@ public class FVUGUIAutomator {
                 } catch (IOException ignored) {}
             }
         }
+    }
+
+    private static URL[] collectJarUrls(PrintStream origOut) {
+        List<URL> urls = new ArrayList<>();
+        String cp = System.getProperty("java.class.path", "");
+        String sep = File.pathSeparator;
+        for (String entry : cp.split(Pattern.quote(sep))) {
+            if (entry == null || entry.trim().isEmpty()) continue;
+            File f = new File(entry.trim());
+            if (f.exists() && f.isFile() && entry.toLowerCase().endsWith(".jar")) {
+                try {
+                    urls.add(f.toURI().toURL());
+                } catch (Exception ignored) {}
+            }
+        }
+        File defaultFvuDir = new File("fvu-tool");
+        if (urls.isEmpty() && defaultFvuDir.isDirectory()) {
+            File[] jars = defaultFvuDir.listFiles((d, name) -> name.toLowerCase().endsWith(".jar"));
+            if (jars != null) {
+                for (File jar : jars) {
+                    try {
+                        urls.add(jar.toURI().toURL());
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+        origOut.println("[FVU Runner] Loaded " + urls.size() + " JARs into HeadlessClassLoader");
+        return urls.toArray(new URL[0]);
     }
 
     private static String detectJarFvuVersion(String explicitVersion) {
